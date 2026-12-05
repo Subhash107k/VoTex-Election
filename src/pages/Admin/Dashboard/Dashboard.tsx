@@ -36,7 +36,7 @@ export default function Dashboard({
   team,
   loading,
 }: DashboardProps) {
-  if (loading || !stats) {
+  if (loading && !stats) {
     return (
       <div className="space-y-4">
         <PageHeader
@@ -55,6 +55,23 @@ export default function Dashboard({
     );
   }
 
+  if (!stats) {
+    return (
+      <div className="space-y-4">
+        <PageHeader
+          title="Admin Dashboard"
+          description="Operational telemetry could not be loaded."
+        />
+        <div className="rounded-2xl border border-rose-500/30 bg-rose-500/10 p-6 text-sm text-rose-600 dark:text-rose-300">
+          Unable to load dashboard statistics from the server. Please refresh or verify your permissions.
+        </div>
+      </div>
+    );
+  }
+
+  const pendingVoterCount = voters.filter(
+    (v) => !v.isSuspended && (!v.isApproved || !v.isVerified),
+  ).length;
   const activeElection =
     elections.find((election) => election.status === "Active") ?? elections[0];
 
@@ -75,7 +92,7 @@ export default function Dashboard({
         />
         <StatCard
           title="Total admins"
-          value={stats.metrics.totalAdmins ?? team?.length ?? 1}
+          value={stats.metrics.totalAdmins ?? team?.length ?? 0}
           subtitle="System operators & administrators"
           icon={<UserCheck className="h-4 w-4" />}
           accent="text-purple-600"
@@ -135,11 +152,7 @@ export default function Dashboard({
                   <CheckCircle2 className="h-4 w-4" /> Verification backlog
                 </div>
                 <div className="mt-2 text-2xl font-semibold text-slate-900 dark:text-white">
-                  {Math.max(
-                    0,
-                    stats.metrics.totalCandidates -
-                      stats.metrics.verifiedVoters,
-                  )}
+                  {pendingVoterCount}
                 </div>
               </div>
             </div>

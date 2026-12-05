@@ -9,14 +9,13 @@ import {
   ScanFace,
 } from "lucide-react";
 
-const VOTE_THRESHOLD = 60; // 60% minimum for voting
-
 interface FaceMatchResultProps {
   status: "idle" | "success" | "failed" | "processing";
   score?: number;
   threshold?: number;
+  padDecision?: string;
+  assuranceMode?: string;
   message?: string;
-  registeredImage?: string;
   liveImage?: string;
 }
 
@@ -24,8 +23,9 @@ export default function FaceMatchResult({
   status,
   score,
   threshold,
+  padDecision,
+  assuranceMode,
   message,
-  registeredImage,
   liveImage,
 }: FaceMatchResultProps) {
   if (status === "idle") return null;
@@ -33,18 +33,12 @@ export default function FaceMatchResult({
   const ok = status === "success";
   const isProcessing = status === "processing";
 
-  // Normalise to percentage (handle both 0-1 and 0-100 ranges)
+  // Server decision is authoritative; display raw similarity ratio strictly as informational
   const scorePercent =
     score !== undefined ? Math.round(score <= 1 ? score * 100 : score) : undefined;
-  const thresholdPercent =
-    threshold !== undefined
-      ? Math.round(threshold <= 1 ? threshold * 100 : threshold)
-      : VOTE_THRESHOLD;
-
-  const aboveThreshold = scorePercent !== undefined && scorePercent >= VOTE_THRESHOLD;
-  const emptyRegisteredLabel = registeredImage
-    ? "Registered biometric capture"
-    : "No registered capture on file";
+  const thresholdDisplay =
+    threshold !== undefined ? threshold.toFixed(2) : undefined;
+  const aboveThreshold = ok;
   const emptyLiveLabel = liveImage
     ? "Live biometric capture"
     : "Awaiting live biometric capture";
@@ -151,8 +145,10 @@ export default function FaceMatchResult({
               </strong>
             </span>
             <span className="text-slate-500">
-              Minimum Required:{" "}
-              <strong className="text-slate-300">{thresholdPercent}%</strong>
+              Server Threshold:{" "}
+              <strong className="text-slate-300">
+                {thresholdDisplay ?? "Server-controlled"}
+              </strong>
             </span>
           </div>
 
@@ -165,70 +161,33 @@ export default function FaceMatchResult({
               }`}
               style={{ width: `${Math.min(100, scorePercent)}%` }}
             />
-            <div
-              className="absolute top-0 h-full w-0.5 bg-white/50"
-              style={{ left: `${Math.min(100, thresholdPercent)}%` }}
-            />
           </div>
 
-          <p className={`text-[11px] font-bold ${aboveThreshold ? "text-emerald-400" : "text-rose-400"}`}>
-            {aboveThreshold
-              ? `✓ Face Matched — ${scorePercent}% ≥ ${thresholdPercent}% required`
-              : `✕ Face Not Matched — ${scorePercent}% < ${thresholdPercent}% required`}
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+            <span className={aboveThreshold ? "text-emerald-400" : "text-rose-400"}>
+              {aboveThreshold
+                ? "✓ Server 1:1 Identity Match Confirmed"
+                : "✕ Server 1:1 Identity Verification Rejected"}
+            </span>
+            {padDecision && (
+              <span className="text-slate-400 font-mono text-[10px]">
+                PAD: {padDecision}
+                {assuranceMode ? ` · ${assuranceMode}` : ""}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Side-by-Side Biometric Image Comparison */}
+      {/* Privacy-Preserving Live Capture Preview (enrolled reference photo is never exposed to browser) */}
       {!isProcessing && (
-        <div className="grid grid-cols-2 gap-3">
-          {/* Registered Biometric */}
+        <div className="grid grid-cols-1 gap-3">
           <div className="space-y-1.5">
             <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 text-center">
-              Registered Biometric
+              Live Verification Capture (Enrolled Template Sealed in Server Vault)
             </p>
             <div
-              className={`relative aspect-square overflow-hidden rounded-2xl border-2 bg-slate-900 ${
-                ok ? "border-emerald-500/40" : "border-slate-700/50"
-              }`}
-            >
-              {registeredImage ? (
-                <img
-                  src={registeredImage}
-                  alt="Registered Biometric Capture"
-                  className="h-full w-full object-cover"
-                />
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center gap-2 p-3 text-center">
-                  <div className="relative flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-700 bg-slate-950/80">
-                    <ScanFace className="h-10 w-10 text-slate-500" />
-                    <Fingerprint className="absolute -bottom-1 -right-1 h-6 w-6 rounded-full bg-slate-900 p-1 text-blue-400 ring-1 ring-blue-500/30" />
-                  </div>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Biometric Image
-                  </span>
-                  <span className="max-w-[8rem] text-[10px] leading-snug text-slate-500">
-                    {emptyRegisteredLabel}
-                  </span>
-                </div>
-              )}
-              <div
-                className={`absolute bottom-0 left-0 right-0 py-1 text-center text-[9px] font-black uppercase tracking-widest ${
-                  ok ? "bg-emerald-500/80 text-white" : "bg-slate-900/80 text-slate-400"
-                }`}
-              >
-                {ok ? "✓ Verified" : "Enrolled"}
-              </div>
-            </div>
-          </div>
-
-          {/* Live Verification Capture */}
-          <div className="space-y-1.5">
-            <p className="text-[10px] font-black uppercase tracking-widest text-slate-400 text-center">
-              Live Verification
-            </p>
-            <div
-              className={`relative aspect-square overflow-hidden rounded-2xl border-2 bg-slate-900 ${
+              className={`relative mx-auto max-w-[200px] aspect-square overflow-hidden rounded-2xl border-2 bg-slate-900 ${
                 ok ? "border-blue-500/40" : "border-rose-500/30"
               }`}
             >
@@ -266,7 +225,7 @@ export default function FaceMatchResult({
             </div>
           </div>
         </div>
-        )}
+      )}
     </div>
   );
 }

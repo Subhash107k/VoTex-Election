@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useId } from "react";
 import { X } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 
@@ -9,6 +9,7 @@ interface ModalProps {
   children: React.ReactNode;
   maxWidth?: "sm" | "md" | "lg" | "xl" | "2xl" | "4xl";
   showCloseButton?: boolean;
+  closeOnEscape?: boolean;
 }
 
 export default function Modal({
@@ -18,16 +19,26 @@ export default function Modal({
   children,
   maxWidth = "md",
   showCloseButton = true,
+  closeOnEscape = true,
 }: ModalProps) {
+  const titleId = useId();
+
   useEffect(() => {
+    if (!isOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && isOpen) {
+      if (e.key === "Escape" && closeOnEscape) {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isOpen, onClose, closeOnEscape]);
 
   const maxWidthStyles = {
     sm: "max-w-sm",
@@ -41,7 +52,12 @@ export default function Modal({
   return (
     <AnimatePresence>
       {isOpen && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={title ? titleId : undefined}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 overflow-y-auto"
+        >
           {/* Backdrop */}
           <motion.div
             initial={{ opacity: 0 }}
@@ -57,13 +73,16 @@ export default function Modal({
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 10 }}
             transition={{ duration: 0.15, ease: "easeOut" }}
-            className={`relative w-full ${maxWidthStyles[maxWidth]} rounded-3xl border border-slate-800 bg-slate-900 text-white shadow-2xl p-6 md:p-8 z-10 my-8`}
+            className={`relative w-full ${maxWidthStyles[maxWidth]} rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xl p-6 md:p-8 z-10 my-8`}
           >
             {/* Header */}
             {(title || showCloseButton) && (
-              <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4">
+              <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-4 mb-4">
                 {title && (
-                  <h2 className="text-lg md:text-xl font-black uppercase tracking-tight text-white">
+                  <h2
+                    id={titleId}
+                    className="text-lg md:text-xl font-black uppercase tracking-tight text-slate-900 dark:text-white"
+                  >
                     {title}
                   </h2>
                 )}
@@ -71,7 +90,7 @@ export default function Modal({
                   <button
                     type="button"
                     onClick={onClose}
-                    className="p-1.5 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white transition-colors cursor-pointer ml-auto"
+                    className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-colors cursor-pointer ml-auto"
                     aria-label="Close dialog"
                   >
                     <X className="h-5 w-5" />

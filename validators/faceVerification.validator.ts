@@ -175,20 +175,60 @@ export const verifyFaceLivenessSchema = z.object({
 });
 
 /**
- * Validates the face match request (extends liveness)
+ * Validates the face match request.
+ * In High-Assurance Mode, capturedImage/faceTemplate/livenessChecks/quality are optional
+ * because authoritative Zone 3 embeddings and PAD outcomes were already verified in /challenge/verify.
  */
-export const matchFaceSchema = verifyFaceLivenessSchema.extend({
-  capturedImage: base64ImageSchema,
-  faceTemplate: numericVectorSchema,
+export const matchFaceSchema = z.object({
+  verificationId: z
+    .string({ message: "Verification ID is required." })
+    .min(1, "Verification ID cannot be empty.")
+    .max(100, "Verification ID is too long.")
+    .trim(),
+  electionId: z
+    .string({ message: "Election ID is required." })
+    .min(1, "Election ID cannot be empty.")
+    .max(100, "Election ID is too long.")
+    .trim(),
+  challengeId: z.string().min(1).max(100).trim().optional(),
+  livenessChecks: livenessSchema.optional(),
+  quality: qualitySchema.optional(),
+  capturedImage: base64ImageSchema.optional(),
+  faceTemplate: numericVectorSchema.optional(),
   registeredFaceTemplate: numericVectorSchema.optional(),
   matchThreshold: z
     .number()
     .min(0, "Match threshold must be at least 0.")
     .max(1, "Match threshold must not exceed 1.")
-    .optional()
-    .default(0.85),
+    .optional(),
   checkLiveness: z.boolean().optional().default(true),
   documentImage: base64ImageSchema.optional(),
+});
+
+/**
+ * Validates server-issued randomized PAD challenge creation request
+ */
+export const issueChallengeSchema = z.object({
+  verificationId: z.string().min(1, "Verification ID is required.").max(100).trim(),
+  electionId: z.string().min(1, "Election ID is required.").max(100).trim(),
+});
+
+/**
+ * Validates server-side challenge frame submission
+ */
+export const verifyChallengeFramesSchema = z.object({
+  verificationId: z.string().min(1, "Verification ID is required.").max(100).trim(),
+  electionId: z.string().min(1, "Election ID is required.").max(100).trim(),
+  challengeId: z.string().min(1, "Challenge ID is required.").max(100).trim(),
+  nonce: z
+    .string()
+    .min(32, "Valid cryptographic nonce is required.")
+    .max(128)
+    .trim(),
+  frames: z
+    .array(z.string().min(64))
+    .min(2, "At least 2 challenge keyframes are required.")
+    .max(6, "Maximum 6 frames per submission."),
 });
 
 // ============================================

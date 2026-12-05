@@ -64,7 +64,7 @@ export default defineConfig(({ command, mode }) => {
       // PWA support
       VitePWA({
         registerType: "autoUpdate",
-        includeAssets: ["favicon.ico", "apple-touch-icon.png", "mask-icon.svg"],
+        includeAssets: ["favicon.ico", "favicon.svg", "apple-touch-icon.png"],
         manifest: {
           name: "VoTex - Digital Voting Platform",
           short_name: "VoTex",
@@ -97,13 +97,57 @@ export default defineConfig(({ command, mode }) => {
         workbox: {
           skipWaiting: true,
           clientsClaim: true,
-          maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
+          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
+          // Precache ONLY the lightweight core shell + auth entry pages (never heavy lazy chunks!)
+          globPatterns: [
+            "index.html",
+            "manifest.webmanifest",
+            "favicon.{ico,png,svg}",
+            "apple-touch-icon.png",
+            "icons/*.png",
+            "assets/css/*.css",
+            "assets/js/index.*.js",
+            "assets/js/vendor-react.*.js",
+            "assets/js/vendor-icons.*.js",
+            "assets/js/LoginPage.*.js",
+            "assets/js/RegisterPage.*.js",
+            "assets/js/PublicLanding.*.js",
+          ],
+          globIgnores: ["**/*.map", "**/*.gz", "**/*.br", "**/models/**"],
           navigateFallbackDenylist: [/^\/api/],
           runtimeCaching: [
             {
               urlPattern: /^\/api\/.*$/i,
               handler: "NetworkOnly",
+            },
+            {
+              // Content-hashed lazy JS chunks are cached on demand when navigated to
+              urlPattern: /\/assets\/js\/.*\.js$/i,
+              handler: "CacheFirst",
+              options: {
+                cacheName: "lazy-js-chunks-cache",
+                expiration: {
+                  maxEntries: 60,
+                  maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^\/models\/.*$/i,
+              handler: "CacheFirst",
+              options: {
+                cacheName: "biometric-models-cache",
+                expiration: {
+                  maxEntries: 20,
+                  maxAgeSeconds: 60 * 60 * 24 * 30, // 30 days
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -164,15 +208,7 @@ export default defineConfig(({ command, mode }) => {
         "@hooks": path.resolve(__dirname, "./src/hooks"),
         "@utils": path.resolve(__dirname, "./src/utils"),
         "@types": path.resolve(__dirname, "./src/types"),
-        "@assets": path.resolve(__dirname, "./src/assets"),
-        "@styles": path.resolve(__dirname, "./src/styles"),
         "@db": path.resolve(__dirname, "./src/db"),
-        "@api": path.resolve(__dirname, "./src/api"),
-        "@middleware": path.resolve(__dirname, "./src/middleware"),
-        "@validators": path.resolve(__dirname, "./src/validators"),
-        "@context": path.resolve(__dirname, "./src/context"),
-        "@layouts": path.resolve(__dirname, "./src/layouts"),
-        "@shared": path.resolve(__dirname, "./src/shared"),
       },
 
       // File extensions to resolve
@@ -217,12 +253,16 @@ export default defineConfig(({ command, mode }) => {
       // Target browsers
       target: "es2020",
 
-      // Module preloading
+      // Module preloading: never eagerly preload heavy optional/biometric/admin/chart bundles
       modulePreload: {
         polyfill: true,
-        resolveDependencies: (filename, deps) => {
-          // Exclude certain dependencies from preloading
-          return deps.filter((dep) => !dep.includes("tensorflow"));
+        resolveDependencies: (_filename, deps) => {
+          return deps.filter(
+            (dep) =>
+              !/tensorflow|face-api|FaceVerification|BiometricScanner|vendor-charts|vendor-zxcvbn|vendor-nepali-date|vendor-motion|vendor-socket|Admin/i.test(
+                dep,
+              ),
+          );
         },
       },
 
@@ -232,58 +272,78 @@ export default defineConfig(({ command, mode }) => {
       // Rollup options
       rollupOptions: {
         output: {
-          // Manual chunk splitting
+          // Manual chunk splitting: isolate ONLY heavy leaf vendor dependencies.
+          // App pages/components split cleanly via React.lazy without circular hoisting into entry.
           manualChunks: (id) => {
-            // Node modules
-            if (id.includes("node_modules")) {
-              // React ecosystem
+            const normalizedId = id.replace(/\\/g, "/");
+            if (normalizedId.includes("node_modules")) {
+              // Core React runtime
               if (
-                id.includes("/node_modules/react/") ||
-                id.includes("/node_modules/react-dom/") ||
-                id.includes("/node_modules/react-router/") ||
-                id.includes("/node_modules/scheduler/")
+                normalizedId.includes("/node_modules/react/") ||
+                normalizedId.includes("/node_modules/react-dom/") ||
+                normalizedId.includes("/node_modules/scheduler/")
               ) {
                 return "vendor-react";
               }
 
-              // TensorFlow (large dependency)
+              // Tree-shaken SVG icon primitives (avoids dozens of tiny 0.2 KB icon requests)
+              if (normalizedId.includes("/node_modules/lucide-react/")) {
+                return "vendor-icons";
+              }
+
+              // Face-API kept separate from TensorFlow FaceMesh so face verification
+              // doesn't download unused landmark-detection bundles
+              if (normalizedId.includes("@vladmandic/face-api")) {
+                return "vendor-face-api";
+              }
+
+              // TensorFlow.js & FaceMesh (loaded strictly on-demand inside BiometricScanner)
               if (
-                id.includes("@tensorflow") ||
-                id.includes("@vladmandic/face-api") ||
-                id.includes("face-landmarks-detection")
+                normalizedId.includes("@tensorflow/") ||
+                normalizedId.includes("@tensorflow-models/")
               ) {
                 return "vendor-tensorflow";
               }
 
-              // UI libraries
+              // Password strength dictionary (~820 KB) — lazy-loaded on password input
+              if (normalizedId.includes("/node_modules/zxcvbn/")) {
+                return "vendor-zxcvbn";
+              }
+
+              // Nepali BS/AD calendar converter — lazy-loaded when BS calendar is used
+              if (normalizedId.includes("/node_modules/nepali-date-converter/")) {
+                return "vendor-nepali-date";
+              }
+
+              // Animation library — isolated from auth/landing critical path
               if (
-                id.includes("lucide-react") ||
-                id.includes("framer-motion") ||
-                id.includes("@headlessui") ||
-                id.includes("@radix-ui")
+                normalizedId.includes("/node_modules/motion/") ||
+                normalizedId.includes("/node_modules/framer-motion/")
               ) {
-                return "vendor-ui";
+                return "vendor-motion";
               }
 
-              // Form handling
-              if (id.includes("zod") || id.includes("react-hook-form")) {
-                return "vendor-forms";
+              // Real-time WebSocket client — only loaded for authenticated admin sync
+              if (
+                normalizedId.includes("/node_modules/socket.io-client/") ||
+                normalizedId.includes("/node_modules/engine.io-client/")
+              ) {
+                return "vendor-socket";
               }
 
-              // Chart/visualization
-              if (id.includes("recharts") || id.includes("d3")) {
+              // Chart/visualization libraries — only loaded on Results/Analytics views
+              if (
+                normalizedId.includes("/node_modules/recharts/") ||
+                normalizedId.includes("/node_modules/d3-") ||
+                normalizedId.includes("/node_modules/victory-vendor/")
+              ) {
                 return "vendor-charts";
               }
-            }
 
-            // App code splitting
-            if (id.includes("/pages/")) {
-              const pageName = id.split("/pages/")[1].split("/")[0];
-              return `page-${pageName}`;
-            }
-
-            if (id.includes("/components/face-verification/")) {
-              return "face-verification";
+              // Schema validation
+              if (normalizedId.includes("/node_modules/zod/")) {
+                return "vendor-forms";
+              }
             }
           },
 
@@ -478,17 +538,11 @@ export default defineConfig(({ command, mode }) => {
     // Optimization
     // ============================================
     optimizeDeps: {
-      // Force include these dependencies
-      include: [
-        "react",
-        "react-dom",
-        "zod",
-        "@tensorflow/tfjs-core",
-        "@tensorflow/tfjs-backend-webgl",
-        "@tensorflow-models/face-landmarks-detection",
-      ],
+      // Pre-bundle only minimal core runtime dependencies so dev startup and
+      // Login/Register do not eagerly optimize TensorFlow or face models
+      include: ["react", "react-dom"],
 
-      // Exclude from optimization
+      // Exclude server-only TensorFlow bindings from browser optimization
       exclude: ["@tensorflow/tfjs-node"],
 
       // ESBuild options for dependency optimization

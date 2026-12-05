@@ -52,6 +52,26 @@ const themes = {
   },
 };
 
+export const escapeHtml = (input: unknown): string =>
+  String(input ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
+const sanitizeActionUrl = (url: string): string => {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return escapeHtml(parsed.toString());
+    }
+  } catch {
+    // Fall back to default login URL when invalid or unsafe protocol
+  }
+  return escapeHtml(defaultLoginUrl);
+};
+
 const htmlWrapper = (
   subject: string,
   body: string,
@@ -59,7 +79,9 @@ const htmlWrapper = (
   iconEmoji: string,
   actionUrl: string,
 ) => {
-  // Convert plain text to styled HTML
+  const safeSubject = escapeHtml(subject);
+  const safeActionUrl = sanitizeActionUrl(actionUrl);
+  // Convert plain text to styled HTML with strict HTML escaping
   const htmlBody = body
     .split("\n")
     .map((line) => {
@@ -67,29 +89,26 @@ const htmlWrapper = (
       if (trimmed === "") return "<br/>";
 
       // Style code blocks (indented text)
-      if (trimmed.match(/^\s{4,}/)) {
-        const code = trimmed.trim();
-        return `<div style="background: ${theme.accent}; border-left: 4px solid ${theme.primary}; padding: 16px 20px; margin: 16px 0; border-radius: 0 8px 8px 0; font-family: 'Courier New', monospace; font-size: 24px; font-weight: 700; letter-spacing: 3px; text-align: center; color: ${theme.primary};">${code.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</div>`;
+      if (line.match(/^\s{4,}/)) {
+        const code = escapeHtml(trimmed);
+        return `<div style="background: ${theme.accent}; border-left: 4px solid ${theme.primary}; padding: 16px 20px; margin: 16px 0; border-radius: 0 8px 8px 0; font-family: 'Courier New', monospace; font-size: 24px; font-weight: 700; letter-spacing: 3px; text-align: center; color: ${theme.primary};">${code}</div>`;
       }
 
       // Style section headers
       if (trimmed.match(/^(Election|Ballot Receipt|Reason):/)) {
         const [label, ...value] = trimmed.split(":");
-        return `<p style="margin: 12px 0 4px; font-weight: 600; color: ${theme.primary}; font-size: 13px; text-transform: uppercase; letter-spacing: 1px;">${label}:</p><p style="margin: 0 0 12px; font-size: 15px; color: #2d3436;">${value.join(":").trim()}</p>`;
+        return `<p style="margin: 12px 0 4px; font-weight: 600; color: ${theme.primary}; font-size: 13px; text-transform: uppercase; letter-spacing: 1px;">${escapeHtml(label)}:</p><p style="margin: 0 0 12px; font-size: 15px; color: #2d3436;">${escapeHtml(value.join(":").trim())}</p>`;
       }
 
       // Style numbered lists
       if (trimmed.match(/^\d+\.\s/)) {
         return `<div style="display: flex; align-items: flex-start; margin: 8px 0; gap: 12px;">
-          <span style="background: ${theme.primary}; color: white; width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex-shrink: 0;">${trimmed.match(/^\d+/)?.[0]}</span>
-          <span style="font-size: 15px; color: #2d3436;">${trimmed
-            .replace(/^\d+\.\s/, "")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")}</span>
+          <span style="background: ${theme.primary}; color: white; width: 24px; height: 24px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; flex-shrink: 0;">${escapeHtml(trimmed.match(/^\d+/)?.[0] || "")}</span>
+          <span style="font-size: 15px; color: #2d3436;">${escapeHtml(trimmed.replace(/^\d+\.\s/, ""))}</span>
         </div>`;
       }
 
-      return `<p style="margin: 8px 0; font-size: 15px; color: #2d3436; line-height: 1.7;">${line.replace(/</g, "&lt;").replace(/>/g, "&gt;")}</p>`;
+      return `<p style="margin: 8px 0; font-size: 15px; color: #2d3436; line-height: 1.7;">${escapeHtml(line)}</p>`;
     })
     .join("");
 
@@ -98,7 +117,7 @@ const htmlWrapper = (
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${subject}</title>
+    <title>${safeSubject}</title>
     <style>
       @keyframes float {
         0%, 100% { transform: translateY(0px); }
@@ -222,7 +241,7 @@ const htmlWrapper = (
               <td style="padding: 24px 32px; background: ${theme.accent}; border-bottom: 3px solid ${theme.primary};">
                 <h2 style="margin: 0; font-size: 20px; font-weight: 600; color: ${theme.primary}; display: flex; align-items: center; gap: 10px;">
                   <span style="font-size: 24px;">${iconEmoji}</span>
-                  ${subject}
+                  ${safeSubject}
                 </h2>
               </td>
             </tr>
@@ -240,7 +259,7 @@ const htmlWrapper = (
             <tr>
               <td style="padding: 20px 32px; text-align: center;">
                 <div style="position: relative; display: inline-block;">
-                  <a href="${actionUrl}" class="login-button">
+                  <a href="${safeActionUrl}" class="login-button">
                     <span class="floating-badge">🔐 SECURE</span>
                     <span>
                       <span class="icon">🚀</span>
@@ -374,11 +393,11 @@ export const getPasswordChangedEmail = (fullName: string): EmailTemplate =>
 export const getVoteConfirmationEmail = (
   fullName: string,
   electionTitle: string,
-  ballotId: string,
+  participationCode: string,
 ): EmailTemplate =>
   createTemplate(
-    "Your Vote Has Been Counted! 🎉",
-    `Dear ${fullName},\n\nCongratulations! Your voice has been heard. Your vote has been securely recorded and counted.\n\nElection: ${electionTitle}\nBallot Receipt: ${ballotId}\n\n📋 Save your receipt ID for verification\n🔍 Use it to confirm your vote in the final tally\n🗳️ Thank you for strengthening democracy!\n\nEvery vote matters. You made a difference today.`,
+    "Election Participation Confirmed",
+    `Dear ${fullName},\n\nYour participation in the election has been securely recorded.\n\nElection: ${electionTitle}\nParticipation Reference: ${participationCode}\n\nNote: To protect strict ballot secrecy, this confirmation proves only that you participated and contains NO link to your anonymous ballot or candidate choice.`,
     themes.confirmation,
     "🗳️",
   );

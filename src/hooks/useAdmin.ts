@@ -1,5 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { fetchWithCache, invalidateCache } from "../utils/apiCache.ts";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AuditLog,
   Candidate,
@@ -192,111 +191,201 @@ export function useAdmin({ token }: UseAdminOptions): UseAdminResult {
     }
   }, []);
 
+  const hasLoadedOnceRef = useRef(false);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const tabAbortRef = useRef<AbortController | null>(null);
+  const socketDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadedTabsRef = useRef<Set<string>>(new Set());
+
+  const fetchTabResources = useCallback(
+    async (tab: AdminTab, force = false) => {
+      if (!token) return;
+      const needed: Array<"candidates" | "newsletter" | "parties" | "audit" | "config" | "faqs"> = [];
+      if (tab === "candidates" || tab === "parties") {
+        if (force || !loadedTabsRef.current.has("candidates")) needed.push("candidates");
+      }
+      if (tab === "parties") {
+        if (force || !loadedTabsRef.current.has("parties")) needed.push("parties");
+      }
+      if (tab === "newsletter") {
+        if (force || !loadedTabsRef.current.has("newsletter")) needed.push("newsletter");
+      }
+      if (tab === "reports" || tab === "analytics") {
+        if (force || !loadedTabsRef.current.has("audit")) needed.push("audit");
+      }
+
+      if (needed.length === 0) return;
+
+      tabAbortRef.current?.abort();
+      const controller = new AbortController();
+      tabAbortRef.current = controller;
+
+      const headers = {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      };
+      const reqInit = { headers, signal: controller.signal };
+
+      const okJson = async (settled: PromiseSettledResult<Response> | undefined) => {
+        if (!settled || settled.status !== "fulfilled" || !settled.value.ok) return null;
+        return settled.value.json().catch(() => null);
+      };
+
+      try {
+        const requests = needed.map((key) => {
+          if (key === "candidates") return fetch("/api/candidates?includePending=true", reqInit);
+          if (key === "parties") return fetch("/api/parties", reqInit);
+          if (key === "newsletter") return fetch("/api/admin/newsletter", reqInit);
+          if (key === "audit") return fetch("/api/audit-logs", reqInit);
+          if (key === "config") return fetch("/api/system/config", reqInit);
+          return fetch("/api/faqs", reqInit);
+        });
+
+        const results = await Promise.allSettled(requests);
+        if (controller.signal.aborted) return;
+
+        for (let i = 0; i < needed.length; i++) {
+          const key = needed[i];
+          const data = await okJson(results[i]);
+          if (!data) continue;
+          loadedTabsRef.current.add(key);
+          if (key === "candidates") setCandidates(data.candidates || []);
+          else if (key === "parties") setParties(data.parties || []);
+          else if (key === "newsletter") setNewsletterSubscribers(data.subscribers || []);
+          else if (key === "audit") setAuditLogs(data.logs || []);
+          else if (key === "faqs") setFaqs(data.faqs || []);
+          else if (key === "config" && data.config) {
+            setSmtpForm({
+              smtpHost: data.config.smtpHost || "",
+              smtpPort: data.config.smtpPort || 587,
+              smtpUser: data.config.smtpUser || "",
+              smtpPass: "",
+            });
+            setTwilioForm({
+              twilioSid: data.config.twilioSid || "",
+              twilioToken: "",
+              twilioFrom: data.config.twilioFrom || "",
+            });
+          }
+        }
+      } catch (error) {
+        if ((error as any)?.name !== "AbortError") {
+          console.error(error);
+        }
+      }
+    },
+    [token],
+  );
+
   const fetchData = useCallback(async () => {
-    setLoading(true);
+    if (!token) return;
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     try {
       const headers = {
         Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
       };
+      const reqInit = { headers, signal: controller.signal };
 
-      const [
-        statsRes,
-        electRes,
-        candRes,
-        notifRes,
-        newsletterRes,
-        auditRes,
-        votersRes,
-        configRes,
-        faqsRes,
-        teamRes,
-        partiesRes,
-      ] = await Promise.all([
-        fetch("/api/dashboard/stats", { headers }),
-        fetch("/api/elections", { headers }),
-        fetch("/api/candidates?includePending=true", { headers }),
-        fetch("/api/notifications", { headers }),
-        fetch("/api/admin/newsletter", { headers }),
-        fetch("/api/audit-logs", { headers }),
-        fetch("/api/voters", { headers }),
-        fetch("/api/system/config", { headers }),
-        fetch("/api/faqs", { headers }),
-        fetch("/api/admin/team", { headers }),
-        fetch("/api/parties", { headers }),
-      ]);
+      // Load ONLY the 5 core dashboard endpoints upfront (instead of 11 simultaneous fetches)
+      const [statsRes, electRes, notifRes, votersRes, teamRes] =
+        await Promise.allSettled([
+          fetch("/api/dashboard/stats", reqInit),
+          fetch("/api/elections", reqInit),
+          fetch("/api/notifications", reqInit),
+          fetch("/api/voters", reqInit),
+          fetch("/api/admin/team", reqInit),
+        ]);
 
-      if (statsRes.ok) {
-        const statsData = await statsRes.json();
+      if (controller.signal.aborted) return;
+
+      const okJson = async (settled: PromiseSettledResult<Response>) => {
+        if (settled.status !== "fulfilled" || !settled.value.ok) return null;
+        return settled.value.json().catch(() => null);
+      };
+
+      const statsData = await okJson(statsRes);
+      if (statsData) {
         setStats(statsData);
         setAuditLogs(statsData.recentLogs || []);
       }
-      if (electRes.ok) {
-        const electData = await electRes.json();
-        setElections(electData.elections || []);
-      }
-      if (candRes.ok) {
-        const candData = await candRes.json();
-        setCandidates(candData.candidates || []);
-      }
-      if (notifRes.ok) {
-        const notifData = await notifRes.json();
-        setNotifications(notifData.notifications || []);
-      }
-      if (newsletterRes.ok) {
-        const newsletterData = await newsletterRes.json();
-        setNewsletterSubscribers(newsletterData.subscribers || []);
-      }
-      if (auditRes.ok) {
-        const auditData = await auditRes.json();
-        setAuditLogs(auditData.logs || []);
-      }
-      if (votersRes.ok) {
-        const votersData = await votersRes.json();
-        setVoters(votersData.voters || []);
-      }
-      if (configRes.ok) {
-        const configData = await configRes.json();
-        if (configData.config) {
-          setSmtpForm({
-            smtpHost: configData.config.smtpHost || "",
-            smtpPort: configData.config.smtpPort || 587,
-            smtpUser: configData.config.smtpUser || "",
-            smtpPass: "••••••••••••••",
-          });
-          setTwilioForm({
-            twilioSid: configData.config.twilioSid || "",
-            twilioToken: configData.config.twilioToken || "",
-            twilioFrom: configData.config.twilioFrom || "",
-          });
+      const electData = await okJson(electRes);
+      if (electData) setElections(electData.elections || []);
+      const notifData = await okJson(notifRes);
+      if (notifData) setNotifications(notifData.notifications || []);
+      const votersData = await okJson(votersRes);
+      if (votersData) setVoters(votersData.voters || []);
+      const teamData = await okJson(teamRes);
+      if (teamData) setTeam(teamData.team || []);
+
+      // Also refresh any already-visited secondary tab resources in parallel
+      const visitedTabs = Array.from(loadedTabsRef.current);
+      if (visitedTabs.length > 0) {
+        const extraReqs = visitedTabs.map((key) => {
+          if (key === "candidates") return fetch("/api/candidates?includePending=true", reqInit);
+          if (key === "parties") return fetch("/api/parties", reqInit);
+          if (key === "newsletter") return fetch("/api/admin/newsletter", reqInit);
+          if (key === "audit") return fetch("/api/audit-logs", reqInit);
+          if (key === "config") return fetch("/api/system/config", reqInit);
+          return fetch("/api/faqs", reqInit);
+        });
+        const extraResults = await Promise.allSettled(extraReqs);
+        if (!controller.signal.aborted) {
+          for (let i = 0; i < visitedTabs.length; i++) {
+            const key = visitedTabs[i];
+            const data = await okJson(extraResults[i]);
+            if (!data) continue;
+            if (key === "candidates") setCandidates(data.candidates || []);
+            else if (key === "parties") setParties(data.parties || []);
+            else if (key === "newsletter") setNewsletterSubscribers(data.subscribers || []);
+            else if (key === "audit") setAuditLogs(data.logs || []);
+            else if (key === "faqs") setFaqs(data.faqs || []);
+          }
         }
       }
-      if (faqsRes.ok) {
-        const faqsData = await faqsRes.json();
-        setFaqs(faqsData.faqs || []);
-      }
-      if (teamRes.ok) {
-        const teamData = await teamRes.json();
-        setTeam(teamData.team || []);
-      }
-      if (partiesRes.ok) {
-        const partiesData = await partiesRes.json();
-        setParties(partiesData.parties || []);
-      }
+
+      hasLoadedOnceRef.current = true;
     } catch (error) {
-      console.error(error);
-      triggerToast("Failed to synchronize admin dashboard records.", true);
+      if ((error as any)?.name !== "AbortError") {
+        console.error(error);
+        triggerToast("Failed to synchronize admin dashboard records.", true);
+      }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [token, triggerToast]);
 
   useEffect(() => {
     void fetchData();
+    return () => {
+      fetchAbortRef.current?.abort();
+      tabAbortRef.current?.abort();
+      if (socketDebounceRef.current) clearTimeout(socketDebounceRef.current);
+    };
   }, [fetchData]);
 
-  // Listen to real-time events and refresh admin data
-  useRealTimeSync({ onRefresh: fetchData, token });
+  // Lazily fetch tab-specific resources only when the admin visits that tab
+  useEffect(() => {
+    void fetchTabResources(activeTab);
+  }, [activeTab, fetchTabResources]);
+
+  // Debounced real-time sync (prevents 11-request storms during high vote throughput)
+  const debouncedSocketRefresh = useCallback(() => {
+    if (socketDebounceRef.current) clearTimeout(socketDebounceRef.current);
+    socketDebounceRef.current = setTimeout(() => {
+      void fetchData();
+    }, 1500);
+  }, [fetchData]);
+
+  useRealTimeSync({ onRefresh: debouncedSocketRefresh, token });
 
   const handleCreateOrUpdateElection = useCallback(
     async (payload: ElectionFormValues) => {
@@ -457,17 +546,24 @@ export function useAdmin({ token }: UseAdminOptions): UseAdminResult {
     async (
       candidateId: string,
       status: "Verified" | "Rejected" | "Withdrawn" | "Pending",
+      rejectionReason?: string,
     ) => {
       try {
         const headers = {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
         };
-        const res = await fetch(`/api/candidates/${candidateId}/verify`, {
-          method: "PUT",
-          headers,
-          body: JSON.stringify({ status, rejectionReason: "" }),
-        });
+        const res = await fetch(
+          `/api/candidates/${encodeURIComponent(candidateId)}/verify`,
+          {
+            method: "PUT",
+            headers,
+            body: JSON.stringify({
+              status,
+              rejectionReason: rejectionReason?.trim() || "",
+            }),
+          },
+        );
         if (!res.ok) throw new Error("Verification update failed");
         triggerToast(`Candidate marked as ${status}.`);
         await fetchData();

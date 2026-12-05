@@ -1,13 +1,18 @@
 import React from "react";
-import { Download, Printer, Edit3, ShieldCheck, User } from "lucide-react";
+import { Printer, Edit3, ShieldCheck, User } from "lucide-react";
+import AuthenticatedImage from "../common/AuthenticatedImage";
 
 export default function ProfileHeader({
   profile,
+  token,
+  onSessionExpired,
   onEditProfile,
   onDownloadPdf,
   onPrint,
 }: {
   profile: any;
+  token?: string;
+  onSessionExpired?: () => void;
   onEditProfile?: () => void;
   onDownloadPdf?: () => void;
   onPrint?: () => void;
@@ -17,6 +22,14 @@ export default function ProfileHeader({
   const email = user?.email || user?.username || "No email available";
   const voterId = user?.nationalID || profile?.citizenshipNumber || "Not provided";
   const status = profile?.status || user?.accountStatus || "Verified";
+  const avatarUrl =
+    profile?.photoUrl ||
+    profile?.profilePhoto ||
+    profile?.profilePicture ||
+    user?.profilePhoto ||
+    user?.profilePicture ||
+    user?.faceImage ||
+    "";
 
   const handleDownload = () => {
     if (onDownloadPdf) {
@@ -44,30 +57,23 @@ export default function ProfileHeader({
         {/* Profile Avatar Frame */}
         <div className="relative shrink-0">
           <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-2xl overflow-hidden bg-[var(--surface-muted)] border-2 border-[var(--border-subtle)] shadow-inner flex items-center justify-center">
-            {profile?.photoUrl ||
-            profile?.profilePhoto ||
-            profile?.profilePicture ||
-            user?.profilePhoto ||
-            user?.profilePicture ||
-            user?.faceImage ? (
-              <img
-                src={
-                  profile?.photoUrl ||
-                  profile?.profilePhoto ||
-                  profile?.profilePicture ||
-                  user?.profilePhoto ||
-                  user?.profilePicture ||
-                  user?.faceImage
-                }
-                alt={fullName}
-                className="w-full h-full object-cover"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <div className="flex flex-col items-center justify-center text-[var(--text-secondary)] font-black text-2xl">
-                {fullName.split(" ").filter(Boolean).map((n: string) => n[0]).join("").toUpperCase() || <User className="w-10 h-10" />}
-              </div>
-            )}
+            <AuthenticatedImage
+              src={avatarUrl}
+              token={token}
+              alt={fullName}
+              className="w-full h-full object-cover"
+              onUnauthorized={onSessionExpired}
+              fallback={
+                <div className="flex flex-col items-center justify-center text-[var(--text-secondary)] font-black text-2xl">
+                  {fullName
+                    .split(" ")
+                    .filter(Boolean)
+                    .map((name: string) => name[0])
+                    .join("")
+                    .toUpperCase() || <User className="w-10 h-10" />}
+                </div>
+              }
+            />
           </div>
           <span className="absolute -bottom-1 -right-1 p-1 rounded-full bg-emerald-500 text-white shadow-md ring-2 ring-[var(--surface-card)]" title="Verified Biometric Profile">
             <ShieldCheck className="h-4 w-4" />

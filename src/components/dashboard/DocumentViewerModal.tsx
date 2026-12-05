@@ -4,7 +4,6 @@ import {
   RotateCw,
   ZoomIn,
   ZoomOut,
-  RefreshCw,
   Download,
   Printer,
   Maximize2,
@@ -13,6 +12,30 @@ import {
   FileX,
   Sparkles,
 } from "lucide-react";
+
+export function sanitizeDocumentUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (
+    /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(trimmed) ||
+    trimmed.startsWith("blob:")
+  ) {
+    return trimmed;
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 interface DocumentViewerModalProps {
   open: boolean;
@@ -65,39 +88,68 @@ export default function DocumentViewerModal({
 
   if (!open) return null;
 
+  const safeUrl = sanitizeDocumentUrl(url);
+
   const handleDownload = async () => {
-    if (!url) return;
+    if (!safeUrl) return;
     try {
-      const res = await fetch(url);
+      const res = await fetch(safeUrl);
+      if (!res.ok) throw new Error(`Download failed (${res.status})`);
       const blob = await res.blob();
+      const ext = blob.type.includes("png")
+        ? "png"
+        : blob.type.includes("webp")
+          ? "webp"
+          : blob.type.includes("pdf")
+            ? "pdf"
+            : "jpg";
+      const objectUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = "document-preview";
+      a.href = objectUrl;
+      a.download = `document-preview.${ext}`;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      URL.revokeObjectURL(a.href);
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     } catch (e) {
       console.error("Download failed", e);
     }
   };
 
   const handlePrint = () => {
-    if (!url) return;
-    const w = window.open("", "_blank");
+    if (!safeUrl) return;
+    const w = window.open("", "_blank", "noopener,noreferrer");
     if (!w) return;
-    w.document.write(
-      `<html><head><title>Document Print</title></head><body style="margin:0;display:flex;justify-content:center;align-items:center;background:#fff;"><img src='${url}' style='max-width:100%;height:auto;max-height:100vh;'/></body></html>`,
-    );
-    w.document.close();
-    w.focus();
-    setTimeout(() => {
+    w.document.title = "Document Print";
+    const body = w.document.body;
+    body.style.margin = "0";
+    body.style.display = "flex";
+    body.style.justifyContent = "center";
+    body.style.alignItems = "center";
+    body.style.background = "#ffffff";
+    const img = w.document.createElement("img");
+    img.alt = "Document Print Preview";
+    img.style.maxWidth = "100%";
+    img.style.height = "auto";
+    img.style.maxHeight = "100vh";
+    img.onload = () => {
+      w.focus();
       w.print();
-    }, 250);
+    };
+    img.src = safeUrl;
+    body.appendChild(img);
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 transition-all duration-300">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Document Preview"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 transition-all duration-300"
+    >
       <div
         className={`relative bg-slate-900 border border-slate-800 rounded-3xl shadow-2xl shadow-black/60 overflow-hidden flex flex-col transition-all duration-300 ${
           isFullscreen
@@ -210,12 +262,12 @@ export default function DocumentViewerModal({
         </div>
 
         {/* Viewport Area */}
-        <div className="flex-1 overflow-auto bg-slate-950 p-6 flex items-center justify-center relative select-none cursor-grab active:cursor-grabbing">
-          {url ? (
+        <div className="flex-1 overflow-auto bg-slate-950 p-6 flex items-center justify-center relative select-none">
+          {safeUrl ? (
             <div className="flex items-center justify-center min-h-full w-full">
               <img
                 ref={imgRef}
-                src={url}
+                src={safeUrl}
                 alt="Document Preview"
                 className="max-w-full max-h-full object-contain transition-transform duration-200 ease-out shadow-2xl rounded-lg border border-slate-800"
                 style={{

@@ -40,38 +40,46 @@ export default function ElectionList({
   const [votedElectionIds, setVotedElectionIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     const load = async () => {
       setLoading(true);
       try {
-        const items = await getElections(token);
-        if (!active) return;
-        setElections(items.filter((e) => e.status === "Active" || e.active === true));
-
-        // Load voted elections from receipts and backend voting-status
         const receipts = getLocalVoteReceipts();
         const votedSet = new Set(receipts.map((r) => r.electionId));
-        
-        try {
-          const serverVoted = await getVotingStatus(token);
-          serverVoted.forEach((id: string) => votedSet.add(id));
-        } catch {
-          // ignore
+
+        // Fetch elections & voting status in parallel via shared cache (instant hit from VoterDashboard)
+        const [electionsRes, statusRes] = await Promise.allSettled([
+          getElections(token, { signal: controller.signal }),
+          getVotingStatus(token, { signal: controller.signal }),
+        ]);
+        if (controller.signal.aborted) return;
+
+        if (electionsRes.status === "fulfilled") {
+          setElections(
+            electionsRes.value.filter(
+              (e) => e.status === "Active" || e.active === true,
+            ),
+          );
+        } else {
+          throw electionsRes.reason;
         }
 
-        if (active) {
-          setVotedElectionIds(votedSet);
+        if (statusRes.status === "fulfilled") {
+          statusRes.value.forEach((id: string) => votedSet.add(id));
         }
+
+        setVotedElectionIds(votedSet);
       } catch (err: any) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
         console.error(err);
         setError(err?.message || "Failed to load active elections");
       } finally {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
     void load();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [token]);
 

@@ -4,10 +4,20 @@ import dotenv from "dotenv";
 
 dotenv.config();
 
-const MONGODB_URI =
-  process.env.MONGODB_URI ||
-  "mongodb+srv://Subhash107k:Kriti%401435%40%23@cluster0.jlxznc6.mongodb.net/votex_db?retryWrites=true&w=majority";
+if (process.env.NODE_ENV === "production") {
+  console.error("❌ Refusing to run demo seed script in production environment.");
+  process.exit(1);
+}
+
+const rawMongoUri = process.env.MONGODB_URI?.trim();
+if (!rawMongoUri) {
+  throw new Error(
+    "MONGODB_URI environment variable is required to run scripts/seedMongoAtlas.ts. Do not hardcode database credentials in source files.",
+  );
+}
+const MONGODB_URI: string = rawMongoUri;
 const DB_NAME = process.env.MONGODB_DB_NAME || "votex_db";
+const SEED_PASSWORD = process.env.SEED_DEMO_PASSWORD || "Password123!";
 
 async function seedDatabase() {
   console.log("==================================================");
@@ -19,7 +29,7 @@ async function seedDatabase() {
   await client.connect();
   const db = client.db(DB_NAME);
 
-  const passwordHash = bcrypt.hashSync("Password123!", 10);
+  const passwordHash = bcrypt.hashSync(SEED_PASSWORD, 12);
 
   // 1. Seed Users (1 Admin, 5 Voters, 5 Candidates)
   const usersCollection = db.collection("users");

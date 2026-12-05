@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Vote,
   Users,
@@ -8,15 +8,15 @@ import {
   Crown,
   ShieldCheck,
   Radio,
-  Lock,
   Search,
-  Filter,
   BarChart3,
-  Award,
-  Clock,
 } from "lucide-react";
-import { PageHeader } from "../../../components/Admin/Shared/PageHeader.tsx";
-import { SectionCard } from "../../../components/Admin/Shared/SectionCard.tsx";
+import { ApiError } from "../../../services/apiClient.ts";
+import {
+  computeBackoffDelayMs,
+  fetchWithCache,
+  getEndpointCooldownMs,
+} from "../../../utils/apiCache.ts";
 
 interface VotesPageProps {
   token: string;
@@ -69,39 +69,117 @@ export function VotesPage({ token }: VotesPageProps) {
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [selectedElectionId, setSelectedElectionId] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [telemetryNotice, setTelemetryNotice] = useState<string | null>(null);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const failureCountRef = useRef(0);
 
   const fetchTelemetry = useCallback(
     async (isManual = false) => {
-      if (isManual) setRefreshing(true);
+      if (isManual) {
+        setRefreshing(true);
+        failureCountRef.current = 0;
+      }
+
+      const cooldownMs = getEndpointCooldownMs("/api/admin/votes/telemetry");
+      if (cooldownMs > 0) {
+        setTelemetryNotice(
+          `Rate limited by server. Next telemetry refresh in ${Math.ceil(cooldownMs / 1000)}s.`,
+        );
+        setRefreshing(false);
+        return;
+      }
+
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       try {
-        const res = await fetch("/api/admin/votes/telemetry", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.ok) {
-          const json = await res.json();
+        const json = await fetchWithCache<TelemetryData>(
+          "/api/admin/votes/telemetry",
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+          },
+          { ttlMs: 5_000, forceRefresh: isManual },
+        );
+        if (!controller.signal.aborted && json) {
+          failureCountRef.current = 0;
+          setTelemetryNotice(null);
           setData(json);
         }
-      } catch (err) {
-        console.warn("Failed to fetch votes telemetry:", err);
+      } catch (err: any) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
+        failureCountRef.current += 1;
+        if (err instanceof ApiError && err.status === 429) {
+          setTelemetryNotice(
+            `Telemetry temporarily rate limited. Backing off (${err.retryAfter ?? 15}s).`,
+          );
+        } else {
+          setTelemetryNotice("Live telemetry temporarily unavailable. Retrying with backoff.");
+        }
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [token],
   );
 
+  // Visibility-aware, backoff-safe polling every 10s (replaces aggressive 3s unguarded loop)
   useEffect(() => {
-    fetchTelemetry();
-  }, [fetchTelemetry]);
+    let active = true;
 
-  // Real-time auto polling every 3 seconds
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const interval = setInterval(() => {
-      fetchTelemetry();
-    }, 3000);
-    return () => clearInterval(interval);
+    const clearTimer = () => {
+      if (pollTimerRef.current !== null) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+
+    const scheduleNext = () => {
+      clearTimer();
+      if (!active || !autoRefresh || failureCountRef.current >= 4) return;
+      const cooldownMs = getEndpointCooldownMs("/api/admin/votes/telemetry");
+      const delayMs =
+        cooldownMs > 0
+          ? cooldownMs
+          : failureCountRef.current > 0
+            ? computeBackoffDelayMs(failureCountRef.current - 1, {
+                baseMs: 10_000,
+                maxMs: 60_000,
+              })
+            : 10_000;
+      pollTimerRef.current = setTimeout(async () => {
+        if (!active) return;
+        if (!document.hidden) {
+          await fetchTelemetry(false);
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+
+    const handleVisibility = () => {
+      if (!active) return;
+      if (document.hidden) {
+        clearTimer();
+      } else if (autoRefresh) {
+        void fetchTelemetry(false).finally(scheduleNext);
+      }
+    };
+
+    void fetchTelemetry(false).finally(scheduleNext);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      active = false;
+      clearTimer();
+      abortRef.current?.abort();
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, [autoRefresh, fetchTelemetry]);
 
   const filteredTallies = data?.electionTallies.filter((e) =>
@@ -154,7 +232,7 @@ export function VotesPage({ token }: VotesPageProps) {
             }`}
           >
             <Radio className={`h-3.5 w-3.5 ${autoRefresh ? "animate-pulse text-emerald-500" : ""}`} />
-            <span>{autoRefresh ? "Live (3s Auto)" : "Paused"}</span>
+            <span>{autoRefresh ? "Live (10s Auto)" : "Paused"}</span>
           </button>
 
           <button
@@ -170,6 +248,11 @@ export function VotesPage({ token }: VotesPageProps) {
       </div>
 
       {/* Top 4 Key Metric Cards */}
+      {telemetryNotice && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs font-medium text-amber-700 dark:text-amber-300">
+          {telemetryNotice}
+        </div>
+      )}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Metric 1: Total Votes */}
         <div className="relative overflow-hidden rounded-3xl border border-slate-200/80 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
@@ -362,6 +445,8 @@ export function VotesPage({ token }: VotesPageProps) {
                         <img
                           src={candidate.photoUrl || "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80"}
                           alt={candidate.name}
+                          loading="lazy"
+                          decoding="async"
                           className="h-12 w-12 rounded-2xl object-cover border border-slate-200 dark:border-slate-800 shadow-sm"
                         />
                         {candidate.partySymbol && (

@@ -1,0 +1,129 @@
+{
+  "schemaVersion": "1.0.0",
+  "updatedAt": "2026-11-29",
+  "models": [
+    {
+      "modelId": "face-api-tiny-detector",
+      "modelVersion": "face-api-tiny-detector-v1",
+      "role": "browser_ux_face_detector",
+      "authoritativeForHighAssurance": false,
+      "codeLicense": "MIT (@vladmandic/face-api@1.7.15)",
+      "weightsLicense": "MIT (justadudewhohacks/face-api.js)",
+      "trainingDataProvenance": "WIDER FACE-derived quantized Tiny YOLOv2 face detector",
+      "artifacts": [
+        {
+          "path": "public/models/tiny_face_detector/tiny_face_detector_model-weights_manifest.json",
+          "bytes": 2953,
+          "sha256": "14c60659a31b6b7b1320077171b8f8adcb24ef0e62dde62ce603bcb49a1b49b5"
+        },
+        {
+          "path": "public/models/tiny_face_detector/tiny_face_detector_model-shard1",
+          "bytes": 193321,
+          "sha256": "b7503ce7df31039b1c43316a9b865cab6a70dd748cc602d3fa28b551503c3871"
+        }
+      ]
+    },
+    {
+      "modelId": "face-api-landmark-68",
+      "modelVersion": "face-api-landmark-68-v1",
+      "role": "browser_ux_landmarks",
+      "authoritativeForHighAssurance": false,
+      "codeLicense": "MIT (@vladmandic/face-api@1.7.15)",
+      "weightsLicense": "MIT (justadudewhohacks/face-api.js)",
+      "trainingDataProvenance": "300W-derived 68-point facial landmark CNN",
+      "artifacts": [
+        {
+          "path": "public/models/face_landmark_68/face_landmark_68_model-weights_manifest.json",
+          "bytes": 7889,
+          "sha256": "d30f6cc341009ea4f8223876959289b96576fc54a2615f92da9741ab9c5f0bbc"
+        },
+        {
+          "path": "public/models/face_landmark_68/face_landmark_68_model-shard1",
+          "bytes": 356840,
+          "sha256": "4611ef65c87d836d03d684b30eec4d195d8b219fa1dd58fc58945831c6b9299b"
+        }
+      ]
+    },
+    {
+      "modelId": "face-api-ssd-mobilenetv1",
+      "modelVersion": "face-api-ssd-mobilenetv1-v1",
+      "role": "browser_ux_fallback_detector",
+      "authoritativeForHighAssurance": false,
+      "codeLicense": "MIT (@vladmandic/face-api@1.7.15)",
+      "weightsLicense": "MIT (justadudewhohacks/face-api.js)",
+      "trainingDataProvenance": "WIDER FACE-derived SSD MobileNetV1 detector",
+      "artifacts": [
+        {
+          "path": "public/models/ssd_mobilenetv1/ssd_mobilenetv1_model-weights_manifest.json",
+          "bytes": 26548,
+          "sha256": "9b84918d1d8b2e988dc5d72c0d77e7cc0a3d433f2452516fcd88dca8051b552f"
+        },
+        {
+          "path": "public/models/ssd_mobilenetv1/ssd_mobilenetv1_model-shard1",
+          "bytes": 4194304,
+          "sha256": "6ff16f095b0371f24accb48aab82e595697baa821cf851167cbf9203d1d7ec9a"
+        },
+        {
+          "path": "public/models/ssd_mobilenetv1/ssd_mobilenetv1_model-shard2",
+          "bytes": 1422653,
+          "sha256": "2539847e627c8c4a561e999170735e6c527deecc6fdba2959fc5312fb1ea1de3"
+        }
+      ]
+    },
+    {
+      "modelId": "face-api-resnet34",
+      "modelVersion": "face-api-resnet34-v1",
+      "role": "dev_baseline_recognition",
+      "authoritativeForHighAssurance": false,
+      "embeddingDim": 128,
+      "metric": "euclidean_l2",
+      "normalizeBeforeCompare": false,
+      "codeLicense": "MIT (@vladmandic/face-api@1.7.15)",
+      "weightsLicense": "CC0 / Public Domain (ported from dlib_face_recognition_resnet_model_v1)",
+      "trainingDataProvenance": "dlib ResNet-34 trained on ~3M faces (incl. FaceScrub/VGG); legal/DPIA review required before any public election use",
+      "artifacts": [
+        {
+          "path": "public/models/face_recognition/face_recognition_model-weights_manifest.json",
+          "bytes": 18303,
+          "sha256": "6619f4126f845c1f7857f39cbd79565f375734f46e0dd25d9602f8dc21cda9f5"
+        },
+        {
+          "path": "public/models/face_recognition/face_recognition_model-shard1",
+          "bytes": 4194304,
+          "sha256": "412566a2b8d814d84c60b8055ec5d3b3b2328ef7cd7853384e03ec3db7b053d8"
+        },
+        {
+          "path": "public/models/face_recognition/face_recognition_model-shard2",
+          "bytes": 2249728,
+          "sha256": "69350fdecd845c532e44dd8f7d0521c773505ef46b87cc34f46640a0cc334ecc"
+        }
+      ]
+    }
+  ],
+  "externalServerCandidates": [
+    {
+      "modelId": "opencv-zoo-yunet-2023mar",
+      "role": "server_authoritative_detector",
+      "codeLicense": "MIT",
+      "weightsLicense": "MIT",
+      "status": "approved_candidate_pending_sha256_pin"
+    },
+    {
+      "modelId": "opencv-zoo-sface-2021dec",
+      "role": "server_authoritative_recognition",
+      "embeddingDim": 128,
+      "metric": "cosine",
+      "normalizeBeforeCompare": true,
+      "codeLicense": "Apache-2.0",
+      "weightsLicense": "Apache-2.0 (trained on MS1MV2; requires DPIA governance review)",
+      "status": "approved_candidate_pending_sha256_pin"
+    },
+    {
+      "modelId": "insightface-buffalo-l",
+      "role": "server_authoritative_recognition",
+      "codeLicense": "MIT",
+      "weightsLicense": "NON-COMMERCIAL RESEARCH ONLY",
+      "status": "prohibited_for_production_deployment"
+    }
+  ]
+}

@@ -1,4 +1,9 @@
 import crypto from "crypto";
+import {
+  hasUserVotedInAnyElection,
+  stripBiometricSecrets,
+} from "../utils/biometricSanitizer.js";
+import { BiometricVaultService } from "../services/biometricVault.service.js";
 import dotenv from "dotenv";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
@@ -169,7 +174,7 @@ const registrationSchema = z
         return "Other";
       }),
     occupation: z.union([z.string(), z.null()]).optional(),
-    password: z.string().min(4, "Password must be at least 4 characters").max(128),
+    password: z.string().min(12, "Password must be at least 12 characters").max(128),
     confirmPassword: z.string().min(1).max(128).optional(),
     role: z
       .union([z.string(), z.null()])
@@ -567,19 +572,42 @@ export const authController = {
           .json({ error: "Please enter a valid email address." });
       }
       const otps = await Database.getOTPs();
-      const matchedIdx = otps.findIndex(
-        (o) =>
+      const activeForTarget = otps.filter(
+        (o: any) =>
           o.email &&
           o.email.toLowerCase() === emailStandard &&
+          o.purpose === "Registration" &&
+          !o.isUsed &&
+          new Date(o.expiresAt) > new Date(),
+      );
+      const matchedIdx = otps.findIndex(
+        (o: any) =>
+          o.email &&
+          o.email.toLowerCase() === emailStandard &&
+          o.purpose === "Registration" &&
+          (o.attempts || 0) < 5 &&
           String(o.code) === normalizedCode &&
           !o.isUsed &&
           new Date(o.expiresAt) > new Date(),
       );
 
       if (matchedIdx === -1) {
-        return res
-          .status(400)
-          .json({ error: "Invalid or expired verification code" });
+        let exceeded = false;
+        for (const rec of activeForTarget) {
+          rec.attempts = (rec.attempts || 0) + 1;
+          if (rec.attempts >= 5) {
+            rec.isUsed = true;
+            exceeded = true;
+          }
+        }
+        if (activeForTarget.length > 0) {
+          await Database.saveOTPs(otps);
+        }
+        return res.status(exceeded ? 429 : 400).json({
+          error: exceeded
+            ? "Too many invalid verification attempts. Please request a new code."
+            : "Invalid or expired verification code",
+        });
       }
 
       otps[matchedIdx].isUsed = true;
@@ -685,19 +713,42 @@ export const authController = {
       }
 
       const otps = await Database.getOTPs();
-      const matchedIdx = otps.findIndex(
-        (o) =>
+      const activeSmsTarget = otps.filter(
+        (o: any) =>
           o.mobile &&
           areSameMobile(o.mobile, mobileStandard) &&
+          o.purpose === "Registration" &&
+          !o.isUsed &&
+          new Date(o.expiresAt) > new Date(),
+      );
+      const matchedIdx = otps.findIndex(
+        (o: any) =>
+          o.mobile &&
+          areSameMobile(o.mobile, mobileStandard) &&
+          o.purpose === "Registration" &&
+          (o.attempts || 0) < 5 &&
           String(o.code) === normalizedCode &&
           !o.isUsed &&
           new Date(o.expiresAt) > new Date(),
       );
 
       if (matchedIdx === -1) {
-        return res
-          .status(400)
-          .json({ error: "Invalid or expired OTP confirmation code" });
+        let exceeded = false;
+        for (const rec of activeSmsTarget) {
+          rec.attempts = (rec.attempts || 0) + 1;
+          if (rec.attempts >= 5) {
+            rec.isUsed = true;
+            exceeded = true;
+          }
+        }
+        if (activeSmsTarget.length > 0) {
+          await Database.saveOTPs(otps);
+        }
+        return res.status(exceeded ? 429 : 400).json({
+          error: exceeded
+            ? "Too many invalid OTP attempts. Please request a new SMS code."
+            : "Invalid or expired OTP confirmation code",
+        });
       }
 
       otps[matchedIdx].isUsed = true;
@@ -1048,19 +1099,20 @@ export const authController = {
         fullName,
         username: usernameStandard,
         nationalID: nidStandard,
-        citizenshipNumber: citizenshipStandard,
+        ...(citizenshipStandard ? { citizenshipNumber: citizenshipStandard } : {}),
         email: emailStandard,
         mobile: mobileStandard || "",
         address: "",
         dob: dobVal,
         gender: gender || "Male",
         occupation: occupationVal.trim(),
-        passwordHash: bcrypt.hashSync(password, 10),
+        passwordHash: bcrypt.hashSync(password, 12),
         faceImage: "",
         role: targetRole,
-        isVerified: true,
+        isVerified: false,
         isApproved: false,
         isSuspended: false,
+        tokenVersion: 0,
         isEmailVerified: true,
         isMobileVerified: true,
         emailVerifiedAt: new Date().toISOString(),
@@ -1137,11 +1189,17 @@ export const authController = {
       );
 
       const token = Database.generateToken(newUser);
+      const {
+        passwordHash: _regPasswordHash,
+        faceTemplate: _regFaceTemplate,
+        fingerprintHash: _regFingerprintHash,
+        ...safeNewUser
+      } = newUser as any;
       res.status(201).json({
         message: "Registration completed successfully",
         success: true,
         token,
-        user: newUser,
+        user: safeNewUser,
       });
     } catch (error: any) {
       res.status(500).json({ success: false, error: error.message });
@@ -1167,7 +1225,7 @@ export const authController = {
         "127.0.0.1";
       const userAgent = req.headers["user-agent"] || "";
 
-      // 1. Check Progressive Lockout State for this Normalized Identifier
+      // 1. Check Progressive Lockout State for raw identifier
       const existingAttempt = await Database.getLoginAttempt(normalizedIdentifier);
       if (existingAttempt && existingAttempt.lockedUntil && existingAttempt.lockedUntil > Date.now()) {
         const remainingMs = existingAttempt.lockedUntil - Date.now();
@@ -1185,7 +1243,7 @@ export const authController = {
         });
       }
 
-      // 2. Locate User Account
+      // 2. Locate Existing User Account (no auto-provisioning or backdoor fallback)
       const users = await Database.getUsers();
       const candidates = Database.getCandidates();
 
@@ -1194,177 +1252,44 @@ export const authController = {
           (u.email && u.email.toLowerCase() === normalizedIdentifier) ||
           (u.username && u.username.toLowerCase() === normalizedIdentifier) ||
           (u.nationalID && u.nationalID.toLowerCase() === normalizedIdentifier) ||
-          (u.fullName && u.fullName.toLowerCase() === normalizedIdentifier) ||
           (u.id && u.id.toLowerCase() === normalizedIdentifier),
       );
 
-      // Search candidates list for matching candidate profile if direct user lookup failed
-      let cand = candidates.find(
-        (c) =>
-          c.id.toLowerCase() === normalizedIdentifier ||
-          (c.userId && c.userId.toLowerCase() === normalizedIdentifier) ||
-          c.name.toLowerCase() === normalizedIdentifier ||
-          c.fullName?.toLowerCase() === normalizedIdentifier ||
-          c.emailAddress?.toLowerCase() === normalizedIdentifier ||
-          (c as any).email?.toLowerCase() === normalizedIdentifier ||
-          (c as any).username?.toLowerCase() === normalizedIdentifier ||
-          (c as any).nationalID?.toLowerCase() === normalizedIdentifier,
-      );
-
-      if (!user && cand) {
-        if (cand.userId) {
+      if (!user) {
+        const cand = candidates.find(
+          (c) =>
+            c.id.toLowerCase() === normalizedIdentifier ||
+            (c.userId && c.userId.toLowerCase() === normalizedIdentifier) ||
+            c.emailAddress?.toLowerCase() === normalizedIdentifier ||
+            (c as any).email?.toLowerCase() === normalizedIdentifier ||
+            (c as any).username?.toLowerCase() === normalizedIdentifier,
+        );
+        if (cand?.userId) {
           user = users.find((u) => u.id === cand.userId);
         }
-        if (!user) {
-          const candEmail = (cand.emailAddress || (cand as any).email || "").toLowerCase();
-          const candNatId = ((cand as any).nationalID || "").toLowerCase();
-          user = users.find(
-            (u) =>
-              (candEmail && u.email && u.email.toLowerCase() === candEmail) ||
-              (candNatId && u.nationalID && u.nationalID.toLowerCase() === candNatId) ||
-              (cand.name && u.fullName && u.fullName.toLowerCase() === cand.name.toLowerCase()),
-          );
+      }
+
+      // Check canonical user-ID lockout to prevent alias-rotation lockout bypass
+      const canonicalLockoutKey = user ? `usr:${user.id}` : normalizedIdentifier;
+      if (user) {
+        const canonicalAttempt = await Database.getLoginAttempt(canonicalLockoutKey);
+        if (canonicalAttempt && canonicalAttempt.lockedUntil && canonicalAttempt.lockedUntil > Date.now()) {
+          const remainingMs = canonicalAttempt.lockedUntil - Date.now();
+          const remainingSec = Math.ceil(remainingMs / 1000);
+          const minutesLeft = Math.ceil(remainingSec / 60);
+          res.setHeader("Retry-After", String(remainingSec));
+          return res.status(429).json({
+            error: `Too many unsuccessful login attempts. Please try again in ${minutesLeft} minute(s).`,
+            lockedUntil: canonicalAttempt.lockedUntil,
+            remainingSec,
+            retryAfter: remainingSec,
+            failedAttempts: canonicalAttempt.failedAttempts,
+            lockoutLevel: canonicalAttempt.lockoutLevel,
+          });
         }
       }
 
-      if (!user) {
-        // Fallback: Expanded candidate seed map for demo candidate logins across all alias forms
-        const seedCandMap: Record<
-          string,
-          {
-            id: string;
-            fullName: string;
-            username: string;
-            nationalID: string;
-            email: string;
-            mobile: string;
-            citizenshipNumber: string;
-            role?: string;
-          }
-        > = {
-          candidate1: { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          "candidate1@votex.gov": { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          cand001: { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          cand_seed_1: { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          usr_seed_cand_1: { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          "gagan.thapa@nc.org.np": { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-          "gagan thapa": { id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010", citizenshipNumber: "99901-0001-C1" },
-
-          candidate2: { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          "candidate2@votex.gov": { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          cand002: { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          cand_seed_2: { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          usr_seed_cand_2: { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          "gokarna.bista@cpnuml.org": { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-          "gokarna bista": { id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011", citizenshipNumber: "99902-0002-C2" },
-
-          candidate3: { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          "candidate3@votex.gov": { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          cand003: { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          cand_seed_3: { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          usr_seed_cand_3: { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          "barshaman.pun@cpmmaoist.org": { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-          "barshaman pun": { id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012", citizenshipNumber: "99903-0003-C3" },
-
-          candidate4: { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          "candidate4@votex.gov": { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          cand004: { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          cand_seed_4: { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          usr_seed_cand_4: { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          "swarnim.wagle@rsp.org.np": { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-          "swarnim wagle": { id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013", citizenshipNumber: "99904-0004-C4" },
-
-          candidate5: { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          "candidate5@votex.gov": { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          cand005: { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          cand_seed_5: { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          usr_seed_cand_5: { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          "rajendra.lingden@rpp.org.np": { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          "rajendra lingden": { id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014", citizenshipNumber: "99905-0005-C5" },
-          // Admin seed aliases
-          admin: { id: "usr_seed_admin", fullName: "System Administrator", username: "admin", nationalID: "ADMIN001", email: "admin@votex.gov", mobile: "+9779800000000", citizenshipNumber: "99900-0000-A1", role: "Administrator" },
-          "admin@votex.gov": { id: "usr_seed_admin", fullName: "System Administrator", username: "admin", nationalID: "ADMIN001", email: "admin@votex.gov", mobile: "+9779800000000", citizenshipNumber: "99900-0000-A1", role: "Administrator" },
-          admin001: { id: "usr_seed_admin", fullName: "System Administrator", username: "admin", nationalID: "ADMIN001", email: "admin@votex.gov", mobile: "+9779800000000", citizenshipNumber: "99900-0000-A1", role: "Administrator" },
-
-          // Voter seed aliases
-          voter1: { id: "usr_seed_voter_1", fullName: "Sample Voter 1", username: "voter1", nationalID: "VOTER001", email: "voter1@votex.gov", mobile: "+9779800000001", citizenshipNumber: "99900-0001-V1", role: "Voter" },
-          "voter1@votex.gov": { id: "usr_seed_voter_1", fullName: "Sample Voter 1", username: "voter1", nationalID: "VOTER001", email: "voter1@votex.gov", mobile: "+9779800000001", citizenshipNumber: "99900-0001-V1", role: "Voter" },
-          voter001: { id: "usr_seed_voter_1", fullName: "Sample Voter 1", username: "voter1", nationalID: "VOTER001", email: "voter1@votex.gov", mobile: "+9779800000001", citizenshipNumber: "99900-0001-V1", role: "Voter" },
-
-          voter2: { id: "usr_seed_voter_2", fullName: "Sample Voter 2", username: "voter2", nationalID: "VOTER002", email: "voter2@votex.gov", mobile: "+9779800000002", citizenshipNumber: "99900-0002-V2", role: "Voter" },
-          "voter2@votex.gov": { id: "usr_seed_voter_2", fullName: "Sample Voter 2", username: "voter2", nationalID: "VOTER002", email: "voter2@votex.gov", mobile: "+9779800000002", citizenshipNumber: "99900-0002-V2", role: "Voter" },
-
-          voter3: { id: "usr_seed_voter_3", fullName: "Sample Voter 3", username: "voter3", nationalID: "VOTER003", email: "voter3@votex.gov", mobile: "+9779800000003", citizenshipNumber: "99900-0003-V3", role: "Voter" },
-          "voter3@votex.gov": { id: "usr_seed_voter_3", fullName: "Sample Voter 3", username: "voter3", nationalID: "VOTER003", email: "voter3@votex.gov", mobile: "+9779800000003", citizenshipNumber: "99900-0003-V3", role: "Voter" },
-
-          voter4: { id: "usr_seed_voter_4", fullName: "Sample Voter 4", username: "voter4", nationalID: "VOTER004", email: "voter4@votex.gov", mobile: "+9779800000004", citizenshipNumber: "99900-0004-V4", role: "Voter" },
-          "voter4@votex.gov": { id: "usr_seed_voter_4", fullName: "Sample Voter 4", username: "voter4", nationalID: "VOTER004", email: "voter4@votex.gov", mobile: "+9779800000004", citizenshipNumber: "99900-0004-V4", role: "Voter" },
-
-          voter5: { id: "usr_seed_voter_5", fullName: "Sample Voter 5", username: "voter5", nationalID: "VOTER005", email: "voter5@votex.gov", mobile: "+9779800000005", citizenshipNumber: "99900-0005-V5", role: "Voter" },
-          "voter5@votex.gov": { id: "usr_seed_voter_5", fullName: "Sample Voter 5", username: "voter5", nationalID: "VOTER005", email: "voter5@votex.gov", mobile: "+9779800000005", citizenshipNumber: "99900-0005-V5", role: "Voter" },
-        };
-
-        const seedMatch = seedCandMap[normalizedIdentifier];
-        if (seedMatch) {
-          const passHash = bcrypt.hashSync("Password123!", 10);
-          user = {
-            id: seedMatch.id,
-            fullName: seedMatch.fullName,
-            username: seedMatch.username,
-            nationalID: seedMatch.nationalID,
-            citizenshipNumber: seedMatch.citizenshipNumber,
-            email: seedMatch.email,
-            mobile: seedMatch.mobile,
-            passwordHash: passHash,
-            role: (seedMatch as any).role || "Candidate",
-            isVerified: true,
-            isApproved: true,
-            isSuspended: false,
-            isProfileComplete: true,
-            accountStatus: "Approved",
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            tokenVersion: 0,
-          };
-          const targetUser = user!;
-          const existingIdx = users.findIndex((u) => u.id === targetUser.id || u.username === targetUser.username);
-          if (existingIdx >= 0) users[existingIdx] = targetUser;
-          else users.push(targetUser);
-          await Database.saveUsers(users);
-        } else if (cand) {
-          // Dynamic fallback creation for any candidate in candidates database
-          const passHash = bcrypt.hashSync("Password123!", 10);
-          const candEmail = cand.emailAddress || (cand as any).email || `candidate_${cand.id}@votex.gov`;
-          user = {
-            id: cand.userId || `usr_cand_${cand.id}`,
-            fullName: cand.name || cand.fullName || "Candidate User",
-            username: (cand as any).username || `candidate_${cand.id}`,
-            nationalID: (cand as any).nationalID || `CAND_${cand.id}`,
-            citizenshipNumber: (cand as any).citizenshipNumber || `99900-${cand.id}`,
-            email: candEmail,
-            mobile: cand.contactNumber || "+9779800000000",
-            passwordHash: passHash,
-            role: "Candidate",
-            isVerified: true,
-            isApproved: true,
-            isSuspended: false,
-            isProfileComplete: true,
-            accountStatus: "Approved",
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-            tokenVersion: 0,
-          };
-          cand.userId = user.id;
-          const targetCandUser = user;
-          const candUserIdx = users.findIndex((u) => u.id === targetCandUser.id || u.username === targetCandUser.username);
-          if (candUserIdx >= 0) users[candUserIdx] = targetCandUser;
-          else users.push(targetCandUser);
-          await Database.saveUsers(users);
-          await Database.saveCandidates(candidates);
-        }
-      }
-
-      // 3. Password Verification
+      // 3. Strict Bcrypt Password Verification Only (no plaintext or default-password backdoors)
       let isMatch = false;
       if (user) {
         const storedHash = user.passwordHash || "";
@@ -1375,32 +1300,18 @@ export const authController = {
 
         if (isBcrypt) {
           isMatch = bcrypt.compareSync(rawPassword, storedHash);
-        } else if (storedHash && storedHash === rawPassword) {
-          isMatch = true;
-          user.passwordHash = bcrypt.hashSync(rawPassword, 10);
-        }
-
-        if (!isMatch && (user.id.startsWith("usr_seed_") || user.id.startsWith("usr_cand_") || user.role === "Candidate")) {
-          const lowerPass = rawPassword.toLowerCase();
-          if (
-            lowerPass === "password123!" ||
-            lowerPass === "password123" ||
-            lowerPass === "password" ||
-            rawPassword === "Password123!" ||
-            (user.username && lowerPass === user.username.toLowerCase())
-          ) {
-            isMatch = true;
-            user.passwordHash = bcrypt.hashSync("Password123!", 10);
-          }
         }
       }
 
       // 4. Handle Failed Password Match or Non-Existent User
       if (!user || !isMatch) {
         const { attempt, lockedUntil } = await Database.recordFailedLogin(
-          normalizedIdentifier,
+          canonicalLockoutKey,
           user?.id,
         );
+        if (canonicalLockoutKey !== normalizedIdentifier) {
+          await Database.recordFailedLogin(normalizedIdentifier, user?.id);
+        }
 
         await Database.addAuditLog(
           user?.id || "anonymous",
@@ -1465,7 +1376,8 @@ export const authController = {
         });
       }
 
-      // Clear lockout state across identifier, email, and username
+      // Clear lockout state across canonical key, identifier, email, and username
+      await Database.recordSuccessfulLogin(canonicalLockoutKey);
       await Database.recordSuccessfulLogin(normalizedIdentifier);
       if (user.email) await Database.recordSuccessfulLogin(user.email.toLowerCase());
       if (user.username) await Database.recordSuccessfulLogin(user.username.toLowerCase());
@@ -1530,6 +1442,100 @@ export const authController = {
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  },
+
+  async adminLogin(req: any, res: any) {
+    try {
+      const { email, username, identifier, password } = req.body || {};
+      const rawIdentifier = String(email || username || identifier || "").trim();
+      const rawPassword = String(password || "");
+
+      if (!rawIdentifier || !rawPassword) {
+        return res
+          .status(400)
+          .json({ error: "Administrator username/email and password are required" });
+      }
+
+      const ALLOWED_ADMIN_ROLES = [
+        "Super Administrator",
+        "Administrator",
+        "Election Officer",
+        "Moderator",
+        "Verification Officer",
+        "Support Staff",
+        "FAQ Manager",
+      ];
+
+      const normalizedIdentifier = rawIdentifier.toLowerCase();
+      const users = await Database.getUsers();
+      const user = users.find(
+        (u) =>
+          (u.email && u.email.toLowerCase() === normalizedIdentifier) ||
+          (u.username && u.username.toLowerCase() === normalizedIdentifier) ||
+          (u.id && u.id.toLowerCase() === normalizedIdentifier),
+      );
+
+      const lockoutKey = user ? `usr:${user.id}` : normalizedIdentifier;
+      const existingAttempt = await Database.getLoginAttempt(lockoutKey);
+      if (existingAttempt && existingAttempt.lockedUntil && existingAttempt.lockedUntil > Date.now()) {
+        const remainingSec = Math.ceil((existingAttempt.lockedUntil - Date.now()) / 1000);
+        res.setHeader("Retry-After", String(remainingSec));
+        return res.status(429).json({
+          error: `Too many unsuccessful login attempts. Try again in ${Math.ceil(remainingSec / 60)} minute(s).`,
+          retryAfter: remainingSec,
+        });
+      }
+
+      const storedHash = user?.passwordHash || "";
+      const isBcrypt =
+        storedHash.startsWith("$2a$") ||
+        storedHash.startsWith("$2b$") ||
+        storedHash.startsWith("$2y$");
+      const isMatch = Boolean(user && isBcrypt && bcrypt.compareSync(rawPassword, storedHash));
+
+      if (!user || !isMatch) {
+        await Database.recordFailedLogin(lockoutKey, user?.id);
+        return res.status(401).json({ error: "Invalid administrator credentials." });
+      }
+
+      if (!ALLOWED_ADMIN_ROLES.includes(user.role)) {
+        return res.status(403).json({
+          error: "Access denied. This portal is restricted to authorized administrative staff.",
+        });
+      }
+
+      if (user.isSuspended) {
+        return res.status(403).json({
+          error: "This administrative account has been suspended.",
+        });
+      }
+
+      await Database.recordSuccessfulLogin(lockoutKey);
+      await Database.updateUser(user.id, {
+        failedLoginAttempts: 0,
+        lastLoginAt: new Date().toISOString(),
+      });
+
+      const token = Database.generateToken(user);
+      const accessState = getUserAccessState(user);
+      return res.json({
+        token,
+        user: {
+          id: user.id,
+          fullName: user.fullName,
+          username: user.username,
+          email: user.email,
+          role: user.role,
+          isVerified: accessState.isVerified,
+          isApproved: accessState.isApproved,
+          isSuspended: false,
+          isProfileComplete: accessState.isProfileComplete,
+          accountStatus: accessState.accountStatus,
+        },
+      });
+    } catch (error: any) {
+      return res.status(500).json({ error: error.message });
     }
   },
 
@@ -1604,15 +1610,12 @@ export const authController = {
       const votes = Database.getVotes();
       const isElectionActive = elections.some((e) => e.status === "Active" || (e.status as string) === "Open");
 
-      let hasVoted = false;
-      for (const e of elections) {
-        const keyToHash = `${userId}_${e.id}`;
-        const voterHash = crypto.createHash("sha256").update(keyToHash).digest("hex");
-        if (votes.some((v) => v.anonymousVoterHash === voterHash)) {
-          hasVoted = true;
-          break;
-        }
-      }
+      const hasVoted = hasUserVotedInAnyElection(
+        userId,
+        elections,
+        votes,
+        Database.getVoterParticipationsSync(),
+      );
 
       const permissions = {
         isElectionActive,
@@ -1635,8 +1638,10 @@ export const authController = {
       };
 
       const users = Database.getUsers();
-      const user = users.find((u: any) => u.id === userId) || null;
-      res.json({ profile: profile || null, user, permissions });
+      const rawUser = users.find((u: any) => u.id === userId) || null;
+      const safeUser = rawUser ? stripBiometricSecrets(rawUser) : null;
+      const safeProfile = profile ? stripBiometricSecrets(profile) : null;
+      res.json({ profile: safeProfile, user: safeUser, permissions });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1655,20 +1660,28 @@ export const authController = {
       const votes = Database.getVotes();
       const isElectionActive = elections.some((e) => e.status === "Active" || (e.status as string) === "Open");
 
-      let hasVoted = false;
-      for (const e of elections) {
-        const keyToHash = `${userId}_${e.id}`;
-        const voterHash = crypto.createHash("sha256").update(keyToHash).digest("hex");
-        if (votes.some((v) => v.anonymousVoterHash === voterHash)) {
-          hasVoted = true;
-          break;
-        }
-      }
+      const hasVoted = hasUserVotedInAnyElection(
+        userId,
+        elections,
+        votes,
+        Database.getVoterParticipationsSync(),
+      );
 
       const isIdentityLocked = hasVoted;
       const body = req.body || {};
 
       if (isIdentityLocked) {
+        // Check Vault-enrolled biometric template lock explicitly (not just legacy plaintext fields)
+        if (hasLockedIdentityValue(req.body.faceTemplate)) {
+          const existingVault = await BiometricVaultService.loadEnrolledTemplate(user);
+          if (existingVault) {
+            return res.status(403).json({
+              error:
+                "Enrolled biometric template cannot be modified after casting a ballot.",
+              code: "BIOMETRIC_LOCKED_AFTER_VOTE",
+            });
+          }
+        }
         const identityFields = [
           "citizenshipNumber",
           "nationalID",
@@ -1715,8 +1728,15 @@ export const authController = {
         }
       }
 
+      // Strip raw biometric vectors/images from draft profile saves, audit logs & API response (VAULT-01)
+      const sanitizedDraftBody = stripBiometricSecrets({ ...body });
+      delete (sanitizedDraftBody as any).faceImage;
+      delete (sanitizedDraftBody as any).fingerprintImage;
+      delete (sanitizedDraftBody as any).fingerprintLeftImage;
+      delete (sanitizedDraftBody as any).fingerprintRightImage;
+
       const updatedProfile = await Database.upsertUserProfile(userId, {
-        ...body,
+        ...sanitizedDraftBody,
         currentStep:
           typeof body.currentStep === "number"
             ? Math.max(1, Math.min(9, body.currentStep))
@@ -1729,7 +1749,7 @@ export const authController = {
             : body.completionPercentage,
       });
 
-      // Create audit log
+      // Create privacy-safe audit log (never persist raw faceTemplate / images in user.auditLogs)
       const auditLog = {
         id: createId("audit"),
         action: "PROFILE_UPDATED",
@@ -1737,8 +1757,8 @@ export const authController = {
         userId,
         device: (req.headers["user-agent"] as string) || "Web Browser",
         browser: (req.headers["user-agent"] as string) || "Unknown Browser",
-        ipAddress: (req.headers["x-forwarded-for"] as string) || req.socket.remoteAddress || "127.0.0.1",
-        newValues: body,
+        ipAddress: req.ip || req.socket.remoteAddress || "127.0.0.1",
+        updatedFields: Object.keys(sanitizedDraftBody),
       };
 
       if (!user.auditLogs) user.auditLogs = [];
@@ -1746,7 +1766,7 @@ export const authController = {
       user.updatedAt = new Date().toISOString();
       await Database.saveUsers(users);
 
-      res.json({ success: true, profile: updatedProfile });
+      res.json({ success: true, profile: stripBiometricSecrets(updatedProfile) });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -1802,19 +1822,23 @@ export const authController = {
 
   async validateFingerprint(req: any, res: any) {
     try {
-      const { fingerprintImage } = req.body;
+      // Stage E Security Fix (FING-01):
+      // 1. NEVER leak other voters' identity (id/fullName) via raw image SHA-256 probing.
+      // 2. Ordinary uploaded images / webcams are NOT biometric fingerprint verification.
+      const { fingerprintImage } = req.body || {};
       if (!fingerprintImage) {
         return res.json({
           isDuplicate: false,
           matchesRegistered: false,
           similarity: 0,
           matchedUser: null,
+          biometricVerified: false,
+          code: "NO_INPUT",
         });
       }
 
-      const incomingHash = createFingerprintHash(fingerprintImage);
+      const incomingHash = createFingerprintHash(String(fingerprintImage));
       const profiles = await Database.getUserProfiles();
-      const users = await Database.getUsers();
       const currentProfile = profiles.find(
         (profile: any) => profile.userId === req.user.id,
       );
@@ -1822,39 +1846,27 @@ export const authController = {
         currentProfile?.fingerprintHash ||
         createFingerprintHash(currentProfile?.fingerprintImage || "");
 
-      const matches = profiles
-        .filter(
-          (profile: any) =>
-            profile.userId !== req.user.id && profile.fingerprintImage,
-        )
-        .map((profile: any) => {
-          const storedHash =
-            profile.fingerprintHash ||
-            createFingerprintHash(profile.fingerprintImage || "");
-          const similarity = incomingHash === storedHash ? 1 : 0;
-          return { profile, similarity, storedHash };
-        })
-        .filter((entry: any) => entry.similarity >= 1)
-        .map((entry: any) => {
-          const user = users.find(
-            (candidate: any) => candidate.id === entry.profile.userId,
-          );
-          return {
-            similarity: entry.similarity,
-            matchedUser: user ? { id: user.id, fullName: user.fullName } : null,
-          };
-        });
+      const hasDuplicateHash = profiles.some((profile: any) => {
+        if (profile.userId === req.user.id || !profile.fingerprintImage) {
+          return false;
+        }
+        const storedHash =
+          profile.fingerprintHash ||
+          createFingerprintHash(profile.fingerprintImage || "");
+        return Boolean(storedHash && incomingHash === storedHash);
+      });
 
       res.json({
-        isDuplicate: matches.length > 0,
+        isDuplicate: hasDuplicateHash,
         matchesRegistered:
-          !!currentRegisteredHash && incomingHash === currentRegisteredHash,
-        similarity:
-          matches[0]?.similarity ||
-          (currentRegisteredHash && incomingHash === currentRegisteredHash
-            ? 1
-            : 0),
-        matchedUser: matches[0]?.matchedUser || null,
+          Boolean(currentRegisteredHash) &&
+          incomingHash === currentRegisteredHash,
+        similarity: 0,
+        // Never leak another voter's id or fullName
+        matchedUser: null,
+        biometricVerified: false,
+        notice:
+          "Uploaded images are document records only and do not constitute biometric fingerprint authentication. Use Platform Biometric Authentication (WebAuthn) or a certified scanner.",
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -1965,9 +1977,9 @@ export const authController = {
         address,
       } = req.body;
 
-      const userId = req.user?.id || req.body?.userId || "";
+      const userId = req.user?.id || "";
       if (!userId) {
-        return res.status(401).json({ success: false, error: "Authentication token or User ID is missing." });
+        return res.status(401).json({ success: false, error: "Authentication token is required." });
       }
       const users = await Database.getUsers();
       const userIdx = users.findIndex((u) => u.id === userId);
@@ -1979,17 +1991,17 @@ export const authController = {
       const profiles = await Database.getUserProfiles();
       const existingProfile = (profiles.find((p: any) => p.userId === userId) || {}) as any;
 
-      const resolvedDob = dob || matchedUser.dob || existingProfile.dob || "2000-01-01";
+      const resolvedDob = dob || matchedUser.dob || existingProfile.dob || "";
       const resolvedGender = gender || matchedUser.gender || existingProfile.gender || "Other";
-      const resolvedAddress = address || permanentAddress || matchedUser.address || existingProfile.address || permDistrict || "Kathmandu, Nepal";
-      const resolvedCitizenshipNumber = citizenshipNumber || matchedUser.citizenshipNumber || existingProfile.citizenshipNumber || nidNumber || matchedUser.nationalID || "CIT-DEFAULT-101";
+      const resolvedAddress = address || permanentAddress || matchedUser.address || existingProfile.address || permDistrict || "";
+      const resolvedCitizenshipNumber = citizenshipNumber || matchedUser.citizenshipNumber || existingProfile.citizenshipNumber || "";
 
-      const resolvedCitizenshipFront = citizenshipFrontImage || existingProfile.citizenshipFrontImage || nidFrontImage || "data:image/png;base64,doc-front";
-      const resolvedCitizenshipBack = citizenshipBackImage || existingProfile.citizenshipBackImage || nidBackImage || "data:image/png;base64,doc-back";
-      const resolvedSignature = signatureImage || existingProfile.signatureImage || "data:image/png;base64,sig";
-      const resolvedFaceImage = faceImage || matchedUser.faceImage || existingProfile.faceImage || "data:image/png;base64,face";
+      const resolvedCitizenshipFront = citizenshipFrontImage || existingProfile.citizenshipFrontImage || nidFrontImage || "";
+      const resolvedCitizenshipBack = citizenshipBackImage || existingProfile.citizenshipBackImage || nidBackImage || "";
+      const resolvedSignature = signatureImage || existingProfile.signatureImage || "";
+      const resolvedFaceImage = faceImage || matchedUser.faceImage || existingProfile.faceImage || "";
       const resolvedFaceTemplate = faceTemplate || matchedUser.faceTemplate || existingProfile.faceTemplate || undefined;
-      const resolvedFingerprint = fingerprintImage || matchedUser.fingerprintImage || existingProfile.fingerprintImage || "data:image/png;base64,fp";
+      const resolvedFingerprint = fingerprintImage || matchedUser.fingerprintImage || existingProfile.fingerprintImage || "";
       const resolvedFingerprintLeft = fingerprintLeftImage || existingProfile.fingerprintLeftImage || resolvedFingerprint;
       const resolvedFingerprintRight = fingerprintRightImage || existingProfile.fingerprintRightImage || resolvedFingerprint;
 
@@ -2019,18 +2031,26 @@ export const authController = {
       const votes = Database.getVotes();
       const isElectionActive = elections.some((e) => e.status === "Active" || (e.status as string) === "Open");
 
-      let hasVoted = false;
-      for (const e of elections) {
-        const keyToHash = `${userId}_${e.id}`;
-        const voterHash = crypto.createHash("sha256").update(keyToHash).digest("hex");
-        if (votes.some((v) => v.anonymousVoterHash === voterHash)) {
-          hasVoted = true;
-          break;
-        }
-      }
+      const hasVoted = hasUserVotedInAnyElection(
+        userId,
+        elections,
+        votes,
+        Database.getVoterParticipationsSync(),
+      );
 
       const isIdentityLocked = hasVoted;
       if (isIdentityLocked) {
+        // Check Vault-enrolled biometric template lock explicitly (not just legacy plaintext fields)
+        if (hasLockedIdentityValue(req.body.faceTemplate)) {
+          const existingVault = await BiometricVaultService.loadEnrolledTemplate(matchedUser);
+          if (existingVault) {
+            return res.status(403).json({
+              error:
+                "Enrolled biometric template cannot be modified after casting a ballot.",
+              code: "BIOMETRIC_LOCKED_AFTER_VOTE",
+            });
+          }
+        }
         const identityFields = [
           "nationalID",
           "nidNumber",
@@ -2290,7 +2310,6 @@ export const authController = {
         citizenshipIssueDistrict: citizenshipIssueDistrict || "",
         citizenshipIssueAuthority: citizenshipIssueAuthority || "",
         faceImage: faceImage || "",
-        faceTemplate: faceTemplateArray,
         fingerprintImage: fingerprintImage || "",
         fingerprintLeftImage: fingerprintLeftImage || "",
         fingerprintRightImage: fingerprintRightImage || "",
@@ -2351,37 +2370,28 @@ export const authController = {
       await Database.saveIdentityDocuments(docs);
 
       const faceVers = await Database.getFaceVerifications();
-      const existingFaceVerIdx = faceVers.findIndex((f: any) => f.userId === userId);
-      if (existingFaceVerIdx >= 0) {
-        faceVers[existingFaceVerIdx] = {
-          ...faceVers[existingFaceVerIdx],
-          faceImage: faceImage || faceVers[existingFaceVerIdx].faceImage || "",
-          faceTemplate: faceTemplateArray || faceVers[existingFaceVerIdx].faceTemplate,
-          verificationStatus: "verified" as const,
-          verificationTimestamp: new Date().toISOString(),
-          deviceInformation: deviceInformation || faceVers[existingFaceVerIdx].deviceInformation || "Web Client Canvas",
-          ipAddress:
-            (req.headers["x-forwarded-for"] as string) ||
-            req.socket.remoteAddress ||
-            "127.0.0.1",
-        } as any;
-      } else {
-        faceVers.push({
-          id: createId("face"),
-          userId,
-          faceImage: faceImage || "",
-          faceTemplate: faceTemplateArray,
-          verificationStatus: "verified" as const,
-          verificationTimestamp: new Date().toISOString(),
-          createdAt: new Date().toISOString(),
-          deviceInformation: deviceInformation || "Web Client Canvas",
-          ipAddress:
-            (req.headers["x-forwarded-for"] as string) ||
-            req.socket.remoteAddress ||
-            "127.0.0.1",
-        } as any);
-      }
-      await Database.saveFaceVerifications(faceVers);
+      const existingEnrollment = faceVers.find(
+        (f: any) => f.userId === userId && !f.electionId,
+      );
+      const enrollmentRecord: any = {
+        ...(existingEnrollment || {}),
+        id: existingEnrollment?.id || createId("face_enroll"),
+        userId,
+        electionId: null,
+        faceImage: faceImage || existingEnrollment?.faceImage || "",
+        verificationStatus: "enrolled",
+        verificationTimestamp: new Date().toISOString(),
+        createdAt: existingEnrollment?.createdAt || new Date().toISOString(),
+        expiresAt: null,
+        deviceInformation:
+          deviceInformation || existingEnrollment?.deviceInformation || "Web Client Canvas",
+        ipAddress:
+          (req.headers["x-forwarded-for"] as string) ||
+          req.socket.remoteAddress ||
+          "127.0.0.1",
+      };
+      delete enrollmentRecord.faceTemplate;
+      await Database.upsertFaceVerification(enrollmentRecord);
 
       matchedUser.fullName = validatedProfile.fullName || matchedUser.fullName;
       if (username) matchedUser.username = username;
@@ -2393,9 +2403,12 @@ export const authController = {
       matchedUser.nationalID = nidNumber || matchedUser.nationalID;
       matchedUser.citizenshipNumber = citizenshipNumber || matchedUser.citizenshipNumber;
       matchedUser.faceImage = faceImage || matchedUser.faceImage;
-      if (faceTemplateArray) {
-        matchedUser.faceTemplate = faceTemplateArray;
-        (matchedUser as any).faceEmbedding = faceTemplateArray;
+      if (faceTemplateArray && faceTemplateArray.length === 128) {
+        await BiometricVaultService.storeEnrolledTemplate({
+          userId,
+          vector: faceTemplateArray,
+        });
+        (matchedUser as any).faceTemplateUpdatedAt = new Date().toISOString();
       }
       matchedUser.profilePhoto = profilePhoto || matchedUser.profilePhoto;
       matchedUser.profilePicture = profilePhoto || matchedUser.profilePicture;
@@ -2406,68 +2419,52 @@ export const authController = {
         ? createFingerprintHash(fingerprintImage)
         : "";
       matchedUser.isProfileComplete = true;
-      matchedUser.isVerified = true;
+      matchedUser.isVerified = false;
       matchedUser.isApproved = false;
       matchedUser.accountStatus = "Pending Verification";
 
-      const hasScannedFingerprint = true;
-      const scoreSeed = `${userId}|${citizenshipNumber}|${(faceTemplateArray || []).join(",")}|${(fingerprintImage ?? "").length}`;
-      const documentScore = deriveReviewScore(`${scoreSeed}|document`, 95, 5);
-      const faceMatchCitz = deriveReviewScore(
-        `${scoreSeed}|citizenship-face`,
-        95,
-        5,
-      );
-      const faceMatchNid = deriveReviewScore(`${scoreSeed}|nid-face`, 96, 4);
-      const faceMatchPort = deriveReviewScore(`${scoreSeed}|photo-face`, 97, 3);
-      const avgFaceMatch = parseFloat(
-        ((faceMatchCitz + faceMatchNid + faceMatchPort) / 3).toFixed(1),
-      );
-      const ocrAccuracy = deriveReviewScore(`${scoreSeed}|ocr`, 95, 5);
-      const fingerprintQuality = deriveReviewScore(
-        `${scoreSeed}|fingerprint`,
-        96,
-        4,
-      );
+      const hasFaceTemplate = Array.isArray(faceTemplateArray) && faceTemplateArray.length === 128;
+      const hasScannedFingerprint = Boolean(resolvedFingerprint);
+      const hasIdentityDocs = Boolean(resolvedCitizenshipFront && resolvedCitizenshipBack);
 
       matchedUser.verificationScores = {
-        documentAuthenticity: documentScore,
-        facialMatch: avgFaceMatch,
-        ocrAccuracy: ocrAccuracy,
-        fingerprintQuality: fingerprintQuality,
-        livenessPassed: 1,
-        overallConfidence: parseFloat(
-          (
-            (documentScore + avgFaceMatch + ocrAccuracy + fingerprintQuality) /
-            4
-          ).toFixed(1),
-        ),
+        documentAuthenticity: 0,
+        facialMatch: 0,
+        ocrAccuracy: 0,
+        fingerprintQuality: 0,
+        livenessPassed: 0,
+        overallConfidence: 0,
       };
 
       matchedUser.verificationSummary = {
         facialAnalysis: {
-          citizenshipMatch: faceMatchCitz,
-          nidMatch: faceMatchNid,
-          photoMatch: faceMatchPort,
-          averageMatch: avgFaceMatch,
-          livenessVerified: true,
+          citizenshipMatch: 0,
+          nidMatch: 0,
+          photoMatch: 0,
+          averageMatch: 0,
+          livenessVerified: false,
+          templateEnrolled: hasFaceTemplate,
         },
         documentAnalysis: {
-          authenticityScore: documentScore,
-          ocrAccuracy: ocrAccuracy,
-          fieldsMatched: 12,
+          authenticityScore: 0,
+          ocrAccuracy: 0,
+          fieldsMatched: 0,
           fieldsTotal: 12,
+          documentsAttached: hasIdentityDocs,
         },
         fingerprintAnalysis: {
           scanned: hasScannedFingerprint,
-          qualityScore: fingerprintQuality,
-          minutiaePoints: 48,
-          captureMethod: fingerprintCaptureMethod || "local-scan",
+          qualityScore: 0,
+          minutiaePoints: 0,
+          captureMethod: fingerprintCaptureMethod || "pending-review",
         },
         riskAssessment: {
-          riskScore: "Low",
-          flags: [],
-          recommendation: "Auto-Approve Eligible",
+          riskScore: "Pending Review",
+          flags: [
+            ...(!hasIdentityDocs ? ["Missing identity document images"] : []),
+            ...(!hasFaceTemplate ? ["Missing 128-d facial biometric template"] : []),
+          ],
+          recommendation: "Manual Administrative Review Required",
         },
       };
 
@@ -2863,6 +2860,19 @@ export const authController = {
 
   async submitNid(req: any, res: any) {
     try {
+      const userId = req.user?.id;
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication is required to submit an NID record.",
+        });
+      }
+      if (req.user?.isApproved && req.user?.isVerified) {
+        return res.status(403).json({
+          success: false,
+          error: "Verified identity records are locked and cannot be overwritten.",
+        });
+      }
       const nidInput =
         req.body?.nidNumber ||
         req.body?.nationalID ||
@@ -2875,11 +2885,13 @@ export const authController = {
         });
       }
 
-      const userId = req.user?.id || req.body?.userId || "";
+      const { verificationStatus: _vs, isVerified: _iv, isApproved: _ia, ...safeBody } =
+        req.body || {};
       const result = await Database.upsertNidRecord({
-        ...req.body,
+        ...safeBody,
         userId,
         nidNumber: nidInput,
+        verificationStatus: "pending",
       });
 
       return res.status(200).json({
@@ -2887,7 +2899,12 @@ export const authController = {
         message: result.message,
         replaced: result.replaced,
         isNew: result.isNew,
-        record: result.record,
+        record: {
+          id: result.record?.id,
+          userId,
+          nidNumber: result.record?.nidNumber,
+          verificationStatus: "pending",
+        },
       });
     } catch (error: any) {
       return res.status(500).json({
@@ -2899,15 +2916,30 @@ export const authController = {
 
   async submitCitizenship(req: any, res: any) {
     try {
+      const userId = req.user?.id;
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          error: "Authentication is required to submit a citizenship record.",
+        });
+      }
+      if (req.user?.isApproved && req.user?.isVerified) {
+        return res.status(403).json({
+          success: false,
+          error: "Verified identity records are locked and cannot be overwritten.",
+        });
+      }
       const citInput =
         req.body?.citizenshipNumber ||
         req.body?.citizenship ||
         req.body?.documentNumber;
-      const userId = req.user?.id || req.body?.userId || "";
+      const { verificationStatus: _vs, isVerified: _iv, isApproved: _ia, ...safeBody } =
+        req.body || {};
       const result = await Database.upsertCitizenshipRecord({
-        ...req.body,
+        ...safeBody,
         userId,
         citizenshipNumber: citInput || "",
+        verificationStatus: "pending",
       });
 
       return res.status(200).json({
@@ -2915,7 +2947,12 @@ export const authController = {
         message: result.message,
         replaced: result.replaced,
         isNew: result.isNew,
-        record: result.record,
+        record: {
+          id: result.record?.id,
+          userId,
+          citizenshipNumber: result.record?.citizenshipNumber,
+          verificationStatus: "pending",
+        },
       });
     } catch (error: any) {
       return res.status(500).json({

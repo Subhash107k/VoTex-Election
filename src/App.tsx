@@ -1,8 +1,13 @@
-import React, { lazy, Suspense, useEffect, useState } from "react";
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 import ErrorBoundary from "./components/common/ErrorBoundary";
-import NotificationConsole from "./components/dashboard/NotificationConsole";
-import SessionManager from "./components/dashboard/SessionManager";
 import Toast from "./components/common/Toast";
 import { useBrowserPath } from "./hooks/useBrowserPath";
 import { usePersistentTheme } from "./hooks/usePersistentTheme";
@@ -17,14 +22,23 @@ import {
   updateUserPreferences,
 } from "./services/authService";
 import { ApiError } from "./services/apiClient";
+import { clearApiCacheState } from "./utils/apiCache";
+import { runBiometricCleanup } from "./utils/biometricCleanup";
 import type {
   ForgotPasswordForm,
   ForgotPasswordStep,
   LoginForm,
   RegisterForm,
+  ThemeMode,
 } from "./types/auth";
 import type { User } from "./types";
 
+const SessionManager = lazy(
+  () => import("./components/dashboard/SessionManager"),
+);
+const NotificationConsole = lazy(
+  () => import("./components/dashboard/NotificationConsole"),
+);
 const AdminLoginPage = lazy(
   () => import("./components/Admin/AdminLoginPage"),
 );
@@ -54,6 +68,7 @@ const EditProfile = lazy(
 
 const TOKEN_STORAGE_KEY = "votex_token";
 const LOGOUT_REASON_KEY = "votex_logout_reason";
+const DISPATCH_ADMIN_ROLES = new Set(["Super Administrator", "Administrator"]);
 
 const emptyRegisterForm: RegisterForm = {
   fullName: "",
@@ -116,6 +131,25 @@ function calculateAge(dobString: string) {
   return age;
 }
 
+function getHomePath(u: User) {
+  if (u.role === "Voter") {
+    const isComplete = Boolean(u.isProfileComplete || u.profileCompleted);
+    return isComplete ? "/votexDashboard" : "/complete-profile";
+  }
+  const homeByRole: Record<string, string> = {
+    Candidate: "/candidate",
+    Administrator: "/admin",
+    "Super Administrator": "/admin",
+    "Election Officer": "/admin",
+    Moderator: "/admin",
+    "FAQ Manager": "/admin",
+    "Verification Officer": "/admin",
+    "Support Staff": "/admin",
+  };
+
+  return homeByRole[u.role] ?? "/login";
+}
+
 export default function App() {
   const { currentPath, setCurrentPath } = useBrowserPath();
   const { theme, setTheme } = usePersistentTheme();
@@ -139,44 +173,38 @@ export default function App() {
   );
   const [forgotStep, setForgotStep] = useState<ForgotPasswordStep>("request");
 
-  const clearSession = (reason?: string, redirectPath: string = "/") => {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    setToken(null);
-    setCurrentUser(null);
-    setCurrentPath(redirectPath);
+  // Track freshly hydrated token to skip duplicate /api/auth/me immediately after login/register
+  const hydratedTokenRef = useRef<string | null>(null);
+  // Track last server-synced theme to prevent redundant PUT /api/preferences/me right after GET
+  const lastSyncedThemeRef = useRef<ThemeMode | null>(null);
 
-    if (reason) {
-      localStorage.setItem(LOGOUT_REASON_KEY, reason);
-    }
-  };
+  const clearSession = useCallback(
+    (reason?: string, redirectPath: string = "/") => {
+      hydratedTokenRef.current = null;
+      lastSyncedThemeRef.current = null;
+      clearApiCacheState();
+      void runBiometricCleanup();
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem("votex_voter_receipts");
+      setToken(null);
+      setCurrentUser(null);
+      setLoading(false);
+      setCurrentPath(redirectPath);
 
-  const saveSession = (newToken: string, user: User) => {
+      if (reason) {
+        localStorage.setItem(LOGOUT_REASON_KEY, reason);
+      }
+    },
+    [setCurrentPath],
+  );
+
+  const saveSession = useCallback((newToken: string, user: User) => {
+    hydratedTokenRef.current = newToken;
     localStorage.setItem(TOKEN_STORAGE_KEY, newToken);
     setToken(newToken);
     setCurrentUser(user);
-  };
-
-  const syncSession = async () => {
-    if (!token) return;
-
-    try {
-      setLoading(true);
-      const data = await getCurrentUser(token);
-      if (!data.user) {
-        clearSession("Your session ended. Please sign in again.", "/login");
-        return;
-      }
-      setCurrentUser(data.user);
-    } catch (error) {
-      if (!isInvalidSessionError(error)) {
-        console.error(error);
-      }
-      clearSession("Your session ended. Please sign in again.");
-      setCurrentPath("/login");
-    } finally {
-      setLoading(false);
-    }
-  };
+    setLoading(false);
+  }, []);
 
   useEffect(() => {
     const logoutReason = localStorage.getItem(LOGOUT_REASON_KEY);
@@ -188,37 +216,52 @@ export default function App() {
       );
       localStorage.removeItem(LOGOUT_REASON_KEY);
     }
-  }, [token]);
+  }, [token, showToast]);
 
   useEffect(() => {
     if (!token) return;
 
     let active = true;
+    let currentAbort: AbortController | null = null;
 
     const refreshCurrentUser = async () => {
+      currentAbort?.abort();
+      const controller = new AbortController();
+      currentAbort = controller;
+
       try {
-        const data = await getCurrentUser(token);
-        if (!active) return;
+        const data = await getCurrentUser(token, controller.signal);
+        if (!active || controller.signal.aborted) return;
         if (!data.user) {
           clearSession("Your session ended. Please sign in again.", "/login");
           return;
         }
+        hydratedTokenRef.current = token;
         setCurrentUser(data.user);
-      } catch (error) {
+      } catch (error: any) {
+        if (error?.name === "AbortError" || controller.signal.aborted) return;
         if (!isInvalidSessionError(error)) {
           console.error(error);
         }
         if (!active) return;
-        clearSession("Your session ended. Please sign in again.");
-        setCurrentPath("/login");
+        clearSession("Your session ended. Please sign in again.", "/login");
+      } finally {
+        if (active && !controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     };
 
-    refreshCurrentUser();
+    // Skip redundant immediate /api/auth/me when login/register already returned the fresh user
+    if (hydratedTokenRef.current !== token) {
+      void refreshCurrentUser();
+    } else {
+      setLoading(false);
+    }
 
     const handleStorage = (event: StorageEvent) => {
       if (event.key === "votex_profile_refresh") {
-        refreshCurrentUser();
+        void refreshCurrentUser();
       }
       if (event.key === "votex_force_logout_event") {
         clearSession("Session closed on another browser tab.");
@@ -233,7 +276,7 @@ export default function App() {
       channel = new BroadcastChannel("votex_session_sync");
       channel.onmessage = (e) => {
         if (e.data?.type === "PROFILE_REFRESH") {
-          refreshCurrentUser();
+          void refreshCurrentUser();
         }
         if (e.data?.type === "LOGOUT") {
           clearSession(e.data.reason || "Session synchronized logout.");
@@ -246,29 +289,11 @@ export default function App() {
 
     return () => {
       active = false;
+      currentAbort?.abort();
       window.removeEventListener("storage", handleStorage);
       if (channel) channel.close();
     };
-  }, [token]);
-
-  const getHomePath = (u: User) => {
-    if (u.role === "Voter") {
-      const isComplete = Boolean(u.isProfileComplete || u.profileCompleted);
-      return isComplete ? "/votexDashboard" : "/complete-profile";
-    }
-    const homeByRole: Record<string, string> = {
-      Candidate: "/candidate",
-      Administrator: "/admin",
-      "Super Administrator": "/admin",
-      "Election Officer": "/admin",
-      Moderator: "/admin",
-      "FAQ Manager": "/admin",
-      "Verification Officer": "/admin",
-      "Support Staff": "/admin",
-    };
-
-    return homeByRole[u.role] ?? "/login";
-  };
+  }, [token, clearSession]);
 
   useEffect(() => {
     if (currentUser) {
@@ -302,7 +327,9 @@ export default function App() {
 
     if (
       !loading &&
-      /^(\/admin|\/voter|\/candidate|\/votexDashboard|\/complete-profile|\/profile\/edit)/.test(currentPath)
+      /^(\/admin|\/voter|\/candidate|\/votexDashboard|\/complete-profile|\/profile\/edit)/.test(
+        currentPath,
+      )
     ) {
       setCurrentPath(
         currentPath.startsWith("/admin") ? "/admin/login" : "/login",
@@ -310,36 +337,62 @@ export default function App() {
     }
   }, [currentUser, currentPath, loading, setCurrentPath]);
 
-
-
-
   useEffect(() => {
     if (!token || !currentUser) {
       setPreferencesReady(false);
+      lastSyncedThemeRef.current = null;
       return;
     }
 
-    let active = true;
-    getUserPreferences(token)
+    const controller = new AbortController();
+    getUserPreferences(token, controller.signal)
       .then(({ preferences }) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
+        lastSyncedThemeRef.current = preferences.theme;
         setTheme(preferences.theme);
         setPreferencesReady(true);
       })
-      .catch(() => active && setPreferencesReady(false));
+      .catch((err: any) => {
+        if (err?.name !== "AbortError" && !controller.signal.aborted) {
+          setPreferencesReady(false);
+        }
+      });
+
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [token, currentUser?.id]);
 
   useEffect(() => {
     if (!token || !currentUser || !preferencesReady) return;
+    if (lastSyncedThemeRef.current === theme) return;
+    lastSyncedThemeRef.current = theme;
     void updateUserPreferences(token, { theme }).catch(() => undefined);
   }, [theme, token, currentUser?.id, preferencesReady]);
 
-  const handleLogout = () => {
+  const handleLogout = useCallback(() => {
     window.dispatchEvent(new CustomEvent("trigger_votex_logout_confirm"));
-  };
+  }, []);
+
+  const handleSessionLogout = useCallback(
+    (reason?: string) => {
+      clearSession(reason);
+    },
+    [clearSession],
+  );
+
+  const handleExpiredSession = useCallback(() => {
+    clearSession("Your session expired. Please sign in again.", "/login");
+  }, [clearSession]);
+
+  const handleExtendSession = useCallback(async () => {
+    if (token) {
+      const data = await getCurrentUser(token);
+      if (data.user) {
+        setCurrentUser(data.user);
+      }
+    }
+  }, [token]);
 
   const handleRegisterSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -376,7 +429,9 @@ export default function App() {
 
       if (result && result.token && result.user) {
         saveSession(result.token, result.user);
-        showToast("Account created successfully! Please complete your profile verification.");
+        showToast(
+          "Account created successfully! Please complete your profile verification.",
+        );
         setCurrentPath("/complete-profile");
       } else {
         showToast("Account created successfully. Please sign in.");
@@ -408,7 +463,8 @@ export default function App() {
     try {
       setLoading(true);
       const authResult = await loginAccount(loginForm);
-      const user = authResult.user || (await getCurrentUser(authResult.token)).user;
+      const user =
+        authResult.user || (await getCurrentUser(authResult.token)).user;
       if (!user) {
         throw new Error("Your session ended. Please sign in again.");
       }
@@ -454,6 +510,11 @@ export default function App() {
     }
   };
 
+  const showDevDispatchConsole =
+    import.meta.env.DEV &&
+    Boolean(token) &&
+    Boolean(currentUser?.role && DISPATCH_ADMIN_ROLES.has(currentUser.role));
+
   return (
     <div className="relative flex min-h-screen flex-col bg-(--surface-page) font-sans leading-relaxed text-(--text-primary)">
       <Toast toast={toast} />
@@ -488,7 +549,10 @@ export default function App() {
                 theme={theme}
                 setTheme={setTheme}
               />
-            ) : currentUser.role === "Voter" && (!currentUser.isProfileComplete && currentPath === "/complete-profile" || !currentUser.isProfileComplete) ? (
+            ) : currentUser.role === "Voter" &&
+              ((!currentUser.isProfileComplete &&
+                currentPath === "/complete-profile") ||
+                !currentUser.isProfileComplete) ? (
               <CompleteProfile
                 token={token}
                 user={currentUser}
@@ -505,12 +569,12 @@ export default function App() {
                 theme={theme}
                 setTheme={setTheme}
               />
-
             ) : currentUser.role === "Voter" ? (
               <VoterDashboard
                 token={token}
                 user={currentUser}
                 onLogout={handleLogout}
+                onSessionExpired={handleExpiredSession}
                 setCurrentPath={setCurrentPath}
                 theme={theme}
                 setTheme={setTheme}
@@ -523,13 +587,42 @@ export default function App() {
                 theme={theme}
                 setTheme={setTheme}
               />
-            ) : (
+            ) : [
+                "Super Administrator",
+                "Administrator",
+                "Election Officer",
+                "Moderator",
+                "Verification Officer",
+                "Support Staff",
+                "FAQ Manager",
+              ].includes(currentUser.role) ? (
               <AdminPanel
                 token={token}
                 onLogout={handleLogout}
                 theme={theme}
                 setTheme={setTheme}
               />
+            ) : (
+              <div className="min-h-screen flex items-center justify-center p-6 text-center">
+                <div className="max-w-md rounded-2xl border border-rose-500/30 bg-slate-900 p-6 text-white space-y-3">
+                  <h1 className="text-lg font-bold">Unauthorized Role</h1>
+                  <p className="text-sm text-slate-300">
+                    Your account role is not authorized to access this dashboard.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      clearSession(
+                        "Signed out due to unrecognized role.",
+                        "/login",
+                      )
+                    }
+                    className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-bold text-white"
+                  >
+                    Return to Sign In
+                  </button>
+                </div>
+              </div>
             )
           ) : currentPath === "/admin/login" ? (
             <AdminLoginPage
@@ -537,6 +630,10 @@ export default function App() {
               setCurrentPath={setCurrentPath}
               theme={theme}
               setTheme={setTheme}
+              onAdminAuthenticated={(newToken, user) => {
+                saveSession(newToken, user);
+                setCurrentPath("/admin");
+              }}
             />
           ) : currentPath === "/login" ? (
             <LoginPage
@@ -604,21 +701,24 @@ export default function App() {
         </Suspense>
       </ErrorBoundary>
 
-      <SessionManager
-        token={token}
-        userRole={currentUser?.role}
-        theme={theme}
-        setTheme={setTheme}
-        onLogout={(reason) => clearSession(reason)}
-        onExtendSession={async () => {
-          if (token) {
-            const data = await getCurrentUser(token);
-            setCurrentUser(data.user);
-          }
-        }}
-      />
+      {token && (
+        <Suspense fallback={null}>
+          <SessionManager
+            token={token}
+            userRole={currentUser?.role}
+            theme={theme}
+            setTheme={setTheme}
+            onLogout={handleSessionLogout}
+            onExtendSession={handleExtendSession}
+          />
+        </Suspense>
+      )}
 
-      <NotificationConsole userRole={currentUser?.role ?? ""} />
+      {showDevDispatchConsole && (
+        <Suspense fallback={null}>
+          <NotificationConsole userRole={currentUser?.role ?? ""} />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from "react";
-import { Camera, Upload, Trash2, CheckCircle2, User, RefreshCw, X, ShieldCheck, Sparkles } from "lucide-react";
-import { detectSingleFaceApi } from "../../services/tensorflow.ts";
+import { Camera, Upload, Trash2, User, RefreshCw, X, ShieldCheck } from "lucide-react";
 
 interface ProfileAvatarUploaderProps {
   currentPhotoUrl?: string;
@@ -25,15 +24,19 @@ export function ProfileAvatarUploader({
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const modalOpenRef = useRef(false);
+
   const handleFileSelect = (file: File) => {
-    if (!file.type.startsWith("image/")) {
-      alert("Please select a valid image file (JPEG, PNG, WEBP).");
+    const allowedMime = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+    if (!allowedMime.includes(file.type.toLowerCase())) {
+      setCameraError("Please select a valid JPEG, PNG, or WebP image (SVG is not allowed).");
       return;
     }
     if (file.size > 5 * 1024 * 1024) {
-      alert("Image size exceeds maximum limit of 5MB.");
+      setCameraError("Image size exceeds maximum limit of 5MB.");
       return;
     }
+    setCameraError("");
     const reader = new FileReader();
     reader.onload = () => {
       if (reader.result) {
@@ -52,7 +55,32 @@ export function ProfileAvatarUploader({
     }
   };
 
+  const stopCamera = useCallback(() => {
+    modalOpenRef.current = false;
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setFaceDetected(false);
+    setAutoCapturing(false);
+    setShowCameraModal(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      modalOpenRef.current = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
+
   const startCamera = async () => {
+    modalOpenRef.current = true;
     setShowCameraModal(true);
     setCameraLoading(true);
     setCameraError("");
@@ -61,6 +89,10 @@ export function ProfileAvatarUploader({
         video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
         audio: false,
       });
+      if (!modalOpenRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       if (videoRef.current) {
         videoRef.current.srcObject = stream;
@@ -71,14 +103,6 @@ export function ProfileAvatarUploader({
     } finally {
       setCameraLoading(false);
     }
-  };
-
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-    }
-    setShowCameraModal(false);
   };
 
   const [faceDetected, setFaceDetected] = useState(false);
@@ -97,28 +121,40 @@ export function ProfileAvatarUploader({
       onPhotoChange(photoData);
     }
     stopCamera();
-  }, [onPhotoChange]);
+  }, [onPhotoChange, stopCamera]);
 
   useEffect(() => {
     if (!showCameraModal || cameraLoading || cameraError) return;
 
-    let animFrame: number;
+    let loopTimer: ReturnType<typeof setTimeout> | null = null;
+    let captureTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
     let stableCount = 0;
     let isCaptured = false;
+    let detectFn:
+      | ((input: HTMLVideoElement) => Promise<unknown>)
+      | null = null;
 
     const checkFaceLoop = async () => {
+      if (cancelled || isCaptured) return;
       const video = videoRef.current;
-      if (video && video.readyState >= 2 && !isCaptured) {
+      if (video && video.readyState >= 2) {
         try {
-          const apiFace = await detectSingleFaceApi(video);
+          if (!detectFn) {
+            const mod = await import("../../services/tensorflow.ts");
+            if (cancelled) return;
+            detectFn = mod.detectSingleFaceApi;
+          }
+          const apiFace = await detectFn(video);
+          if (cancelled) return;
           if (apiFace) {
             setFaceDetected(true);
             stableCount++;
             if (stableCount >= 2 && !isCaptured) {
               isCaptured = true;
               setAutoCapturing(true);
-              setTimeout(() => {
-                capturePhoto();
+              captureTimer = setTimeout(() => {
+                if (!cancelled) capturePhoto();
               }, 200);
               return;
             }
@@ -130,15 +166,22 @@ export function ProfileAvatarUploader({
           // Ignore frame errors
         }
       }
-      if (!isCaptured) {
-        animFrame = requestAnimationFrame(checkFaceLoop);
+      if (!cancelled && !isCaptured) {
+        // Sample at ~6 FPS instead of 60 FPS requestAnimationFrame to protect main thread & WebGL queue
+        loopTimer = setTimeout(() => {
+          void checkFaceLoop();
+        }, 160);
       }
     };
 
-    animFrame = requestAnimationFrame(checkFaceLoop);
+    loopTimer = setTimeout(() => {
+      void checkFaceLoop();
+    }, 160);
 
     return () => {
-      if (animFrame) cancelAnimationFrame(animFrame);
+      cancelled = true;
+      if (loopTimer) clearTimeout(loopTimer);
+      if (captureTimer) clearTimeout(captureTimer);
     };
   }, [showCameraModal, cameraLoading, cameraError, capturePhoto]);
 
@@ -184,6 +227,21 @@ export function ProfileAvatarUploader({
               </span>
             </div>
           )}
+
+          {/* Hidden File Input wired to Change button */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            aria-label="Upload profile photo"
+            className="sr-only"
+            disabled={disabled}
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) handleFileSelect(file);
+              e.target.value = "";
+            }}
+          />
 
           {/* Hover Overlay */}
           {!disabled && (

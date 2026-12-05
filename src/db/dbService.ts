@@ -22,9 +22,37 @@ dotenv.config({ quiet: true });
 // ============================================
 
 const IS_PRODUCTION = process.env.NODE_ENV === "production";
-const DB_NAME = process.env.MONGODB_DB_NAME || "votex_db";
-const JWT_SECRET = process.env.JWT_SECRET || "dev-secret-change-in-production";
-const ENCRYPTION_KEY = process.env.BACKUP_ENCRYPTION_SECRET || "dev-backup-key";
+const DB_NAME = process.env.MONGODB_DB_NAME?.trim() || "votex_db";
+
+const resolveRequiredSecret = (
+  envName: "JWT_SECRET" | "JWT_REFRESH_SECRET" | "BACKUP_ENCRYPTION_SECRET",
+  devFallback: string,
+): string => {
+  const val = process.env[envName]?.trim();
+  if (val) {
+    if (IS_PRODUCTION && val.length < 32) {
+      throw new Error(`${envName} must be at least 32 characters in production.`);
+    }
+    return val;
+  }
+  if (IS_PRODUCTION) {
+    throw new Error(`${envName} must be set in production.`);
+  }
+  return devFallback;
+};
+
+const JWT_SECRET = resolveRequiredSecret(
+  "JWT_SECRET",
+  "dev-only-jwt-secret-key-min-32-chars-change-me",
+);
+const JWT_REFRESH_SECRET = resolveRequiredSecret(
+  "JWT_REFRESH_SECRET",
+  "dev-only-refresh-secret-key-min-32-chars-change-me",
+);
+const ENCRYPTION_KEY = resolveRequiredSecret(
+  "BACKUP_ENCRYPTION_SECRET",
+  "dev-only-backup-secret-key-min-32-chars-change-me",
+);
 
 // ============================================
 // Types & Interfaces
@@ -228,7 +256,8 @@ export interface FaceVerification {
   matchScore?: number;
   livenessScore?: number;
   verifiedAt?: string;
-  expiresAt?: string;
+  expiresAt?: string | Date | null;
+  consumedAt?: string | null;
   createdAt: string;
   verificationTimestamp?: string;
   deviceInformation?: string;
@@ -347,6 +376,64 @@ export interface Vote {
   digitalSignature?: string;
 }
 
+/**
+ * Election-scoped voter participation roll (Stage C).
+ * Stores ZERO candidateId, ZERO ballotId, ZERO encryptedBallot, ZERO verificationId.
+ */
+export interface VoterParticipation {
+  id: string;
+  electionId: string;
+  voterCommitmentHash: string;
+  participationCode: string;
+  participatedBucket: string;
+  verificationChannel:
+    | "face"
+    | "platform_biometric"
+    | "fingerprint"
+    | "supervised_fallback";
+  createdAt: string;
+}
+
+/**
+ * Unlinkable one-time voting credential stored ONLY as SHA-256(token).
+ * Stores ZERO userId, ZERO voterCommitmentHash, ZERO verificationId, ZERO ballotId.
+ */
+export interface VotingToken {
+  tokenHash: string;
+  electionId: string;
+  expiresAt: Date | string;
+  consumedAt: Date | string | null;
+}
+
+/**
+ * Anonymous sealed ballot record (Stage C).
+ * Stores ZERO candidateId, ZERO anonymousVoterHash, ZERO userId, ZERO deviceInfo.
+ */
+export interface AnonymousBallot {
+  id: string;
+  electionId: string;
+  keyId: string;
+  encryptedBallot: string;
+  ballotCommitHash: string;
+  integrityHmac: string;
+  submittedBucket: string;
+  schemaVersion: "v2";
+}
+
+export interface ElectionTally {
+  id: string;
+  electionId: string;
+  status: "sealed" | "tallied";
+  totalParticipations: number;
+  totalValidBallots: number;
+  totalInvalidBallots: number;
+  countsByCandidate: Record<string, number>;
+  integrityVerified: boolean;
+  talliedAt: string;
+  talliedByOfficerId: string;
+  tallyDigest: string;
+}
+
 export interface AuditLog {
   id: string;
   userId?: string;
@@ -367,6 +454,7 @@ export interface OTPRecord {
   code: string;
   expiresAt: string;
   isUsed: boolean;
+  attempts?: number;
   purpose: string;
   createdAt?: string;
 }
@@ -445,6 +533,8 @@ export class Database {
   private static reconnectAttempts: number = 0;
   private static maxReconnectAttempts: number = 5;
   private static healthCheckInterval: NodeJS.Timeout | null = null;
+  private static initializationPromise: Promise<boolean> | null = null;
+  private static healthCheckInProgress = false;
 
   // In-memory cache for frequently accessed data
   private static cache: Map<string, { data: any[]; timestamp: number }> =
@@ -456,9 +546,24 @@ export class Database {
   // ============================================
 
   static async initialize(): Promise<boolean> {
+    if (this.isConnected && this.client && this.db) return true;
+    if (this.initializationPromise) return this.initializationPromise;
+
+    const initialization = this.initializeConnection();
+    this.initializationPromise = initialization;
+    try {
+      return await initialization;
+    } finally {
+      if (this.initializationPromise === initialization) {
+        this.initializationPromise = null;
+      }
+    }
+  }
+
+  private static async initializeConnection(): Promise<boolean> {
     const uri = process.env.MONGODB_URI;
 
-    if (!uri || uri.includes("username:password") || uri.trim() === "") {
+    if (!uri || /username:password/i.test(uri) || uri.trim() === "") {
       console.warn(
         "MONGODB_URI not configured; using local in-memory fallback data.",
       );
@@ -467,8 +572,19 @@ export class Database {
       return false;
     }
 
+    let client: MongoClient | null = null;
     try {
-      const client = new MongoClient(uri, {
+      if (this.client) {
+        try {
+          await this.client.close();
+        } catch {
+          console.warn("Unable to close the previous MongoDB client cleanly.");
+        }
+        this.client = null;
+        this.db = null;
+      }
+
+      client = new MongoClient(uri, {
         connectTimeoutMS: 5000,
         serverSelectionTimeoutMS: 5000,
         maxPoolSize: 10,
@@ -479,11 +595,11 @@ export class Database {
 
       await client.connect();
 
-      // Verify connection
-      await client.db(DB_NAME).admin().ping();
+      const database = client.db(DB_NAME);
+      await database.admin().ping();
 
       this.client = client;
-      this.db = client.db(DB_NAME);
+      this.db = database;
       this.isConnected = true;
       this.reconnectAttempts = 0;
 
@@ -502,10 +618,28 @@ export class Database {
 
       return true;
     } catch (error: any) {
-      console.warn(
-        `⚠️ MongoDB connection unavailable (${error.message}); using local in-memory fallback data.`,
-      );
+      if (client) {
+        try {
+          await client.close();
+        } catch {
+          console.warn("Unable to close the failed MongoDB client cleanly.");
+        }
+      }
+      if (this.client === client) {
+        this.client = null;
+        this.db = null;
+      }
       this.isConnected = false;
+      const errorName =
+        error instanceof Error ? error.name : "UnknownMongoDBError";
+      const errorCode =
+        error && typeof error === "object" && "code" in error
+          ? error.code
+          : undefined;
+      console.warn("MongoDB initialization failed; credentials were omitted.", {
+        errorName,
+        ...(errorCode !== undefined ? { errorCode } : {}),
+      });
       this.ensureSeedData();
       return false;
     }
@@ -517,6 +651,10 @@ export class Database {
   }
 
   static async disconnect(): Promise<void> {
+    if (this.initializationPromise) {
+      await this.initializationPromise;
+    }
+
     if (this.healthCheckInterval) {
       clearInterval(this.healthCheckInterval);
       this.healthCheckInterval = null;
@@ -537,6 +675,8 @@ export class Database {
     }
 
     this.healthCheckInterval = setInterval(async () => {
+      if (this.healthCheckInProgress) return;
+      this.healthCheckInProgress = true;
       try {
         if (this.db) {
           await this.db.admin().ping();
@@ -551,6 +691,8 @@ export class Database {
           console.warn("⚠️ Database connection lost");
           await this.attemptReconnect();
         }
+      } finally {
+        this.healthCheckInProgress = false;
       }
     }, 30000); // Check every 30 seconds
   }
@@ -612,9 +754,28 @@ export class Database {
       const results = await cursor.toArray();
       return results.map((doc) => this.sanitizeDocument(doc)) as T[];
     } catch (error) {
-      console.error(`Error fetching from ${collectionName}:`, error);
-      return [];
+      this.logDatabaseOperationFailure("find", collectionName, error);
+      throw new Error(`Database query failed for collection "${collectionName}".`);
     }
+  }
+
+  private static logDatabaseOperationFailure(
+    operation: string,
+    collectionName: string,
+    error: unknown,
+  ): void {
+    const errorName =
+      error instanceof Error ? error.name : "UnknownMongoDBError";
+    const errorCode =
+      error && typeof error === "object" && "code" in error
+        ? error.code
+        : undefined;
+    console.error("MongoDB operation failed.", {
+      operation,
+      collectionName,
+      errorName,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    });
   }
 
   static async loadDatabaseCache(): Promise<void> {
@@ -636,6 +797,12 @@ export class Database {
         contactRequests,
         otps,
         auditLogs,
+        voterParticipations,
+        anonymousBallots,
+        electionTallies,
+        fallbackRequests,
+        biometricTemplates,
+        loginAttempts,
       ] = await Promise.all([
         this.findAll<User>("users"),
         this.findAll<UserProfile>("user_profiles"),
@@ -651,6 +818,12 @@ export class Database {
         this.findAll<ContactRequest>("contact_requests"),
         this.findAll<any>("otps"),
         this.findAll<any>("audit_logs"),
+        this.findAll<VoterParticipation>("voter_participations"),
+        this.findAll<AnonymousBallot>("anonymous_ballots"),
+        this.findAll<ElectionTally>("election_tallies"),
+        this.findAll<any>("fallback_requests"),
+        this.findAll<any>("biometric_templates"),
+        this.findAll<LoginAttempt>("login_attempts"),
       ]);
 
       this.inMemStore.set("users", users);
@@ -668,10 +841,17 @@ export class Database {
       this.inMemStore.set("contact_requests", contactRequests);
       this.inMemStore.set("otps", otps);
       this.inMemStore.set("audit_logs", auditLogs);
+      this.inMemStore.set("voter_participations", voterParticipations);
+      this.inMemStore.set("anonymous_ballots", anonymousBallots);
+      this.inMemStore.set("election_tallies", electionTallies);
+      this.inMemStore.set("fallback_requests", fallbackRequests);
+      this.inMemStore.set("biometric_templates", biometricTemplates);
+      this.inMemStore.set("login_attempts", loginAttempts);
 
       console.log("✅ Loaded complete database cache from MongoDB");
     } catch (error) {
-      console.error("Error loading database cache:", error);
+      this.logDatabaseOperationFailure("load cache", "multiple collections", error);
+      throw new Error("Failed to load the MongoDB application cache.");
     }
   }
 
@@ -679,14 +859,28 @@ export class Database {
     collectionName: string,
     filter: Filter<T>,
   ): Promise<T | null> {
-    if (!this.db) return null;
+    if (!this.db) {
+      this.ensureSeedData();
+      const items = (this.inMemStore.get(collectionName) || []) as any[];
+      const entries = Object.entries(filter as Record<string, any>);
+      const matched = items.find((item) =>
+        entries.every(([key, value]) => {
+          if (value && typeof value === "object" && "$regex" in value) {
+            const flags = typeof value.$options === "string" ? value.$options : "";
+            return new RegExp(value.$regex, flags).test(String(item?.[key] ?? ""));
+          }
+          return item?.[key] === value;
+        }),
+      );
+      return matched ? (this.sanitizeDocument(matched) as T) : null;
+    }
     try {
       const collection = this.getCollection<T>(collectionName);
       const doc = await collection.findOne(filter);
       return doc ? (this.sanitizeDocument(doc) as T) : null;
     } catch (error) {
-      console.error(`Error finding in ${collectionName}:`, error);
-      return null;
+      this.logDatabaseOperationFailure("findOne", collectionName, error);
+      throw new Error(`Database query failed for collection "${collectionName}".`);
     }
   }
 
@@ -694,12 +888,26 @@ export class Database {
     collectionName: string,
     document: T,
   ): Promise<T | null> {
+    if (!this.db) {
+      const existing = (this.inMemStore.get(collectionName) || []) as any[];
+      existing.push(document);
+      this.inMemStore.set(collectionName, existing);
+      return document;
+    }
     const collection = this.getCollection<T>(collectionName);
     try {
       const result = await collection.insertOne(
         document as OptionalUnlessRequiredId<T>,
       );
-      return result.acknowledged ? document : null;
+      if (result.acknowledged) {
+        const existing = (this.inMemStore.get(collectionName) || []) as any[];
+        if (!existing.some((item: any) => item?.id && item.id === (document as any)?.id)) {
+          existing.push(document);
+          this.inMemStore.set(collectionName, existing);
+        }
+        return document;
+      }
+      return null;
     } catch (error: any) {
       // If duplicate key error, rethrow so callers can handle atomically
       if (error?.code === 11000 || error?.name === "MongoServerError") {
@@ -756,6 +964,20 @@ export class Database {
     }
   }
 
+  private static async deleteMany<T extends Document>(
+    collectionName: string,
+    filter: Filter<T>,
+  ): Promise<number> {
+    try {
+      const collection = this.getCollection<T>(collectionName);
+      const result = await collection.deleteMany(filter);
+      return result.acknowledged ? result.deletedCount : 0;
+    } catch (error) {
+      console.error(`Error deleting many from ${collectionName}:`, error);
+      return 0;
+    }
+  }
+
   private static async countDocuments<T extends Document>(
     collectionName: string,
     filter: Filter<T> = {},
@@ -778,10 +1000,22 @@ export class Database {
     };
   }
 
-  private static ensureSeedData(): void {
-    if (process.env.NODE_ENV === "production" || process.env.USE_MOCK_DATA === "false") return;
+  private static seedInitialized = false;
+  private static cachedSeedPasswordHash: string | null = null;
 
-    const passwordHash = bcrypt.hashSync("Password123!", 12);
+  private static ensureSeedData(): void {
+    if (
+      this.seedInitialized ||
+      process.env.NODE_ENV === "production" ||
+      process.env.USE_MOCK_DATA === "false"
+    ) {
+      return;
+    }
+    this.seedInitialized = true;
+
+    const passwordHash =
+      this.cachedSeedPasswordHash ||
+      (this.cachedSeedPasswordHash = bcrypt.hashSync("Password123!", 10));
     
     // Sample Voters & Candidates
     const seedUsers: User[] = [
@@ -1206,6 +1440,15 @@ export class Database {
     updates: Partial<User>,
   ): Promise<boolean> {
     updates.updatedAt = new Date().toISOString();
+    const existing = (this.inMemStore.get("users") || []) as User[];
+    const idx = existing.findIndex((u) => u.id === userId);
+    if (idx >= 0) {
+      existing[idx] = { ...existing[idx], ...updates };
+      this.inMemStore.set("users", existing);
+    }
+    if (!this.db) {
+      return idx >= 0;
+    }
     return this.updateOne<User>("users", { id: userId } as Filter<User>, {
       $set: updates,
     });
@@ -1725,6 +1968,7 @@ export class Database {
     if (!existingRecord) {
       const newDocId = this.createId("doc");
       const newRecord = {
+        ...data,
         id: newDocId,
         documentId: newDocId,
         userId,
@@ -1732,14 +1976,13 @@ export class Database {
         documentNumber: rawNid,
         nidNumber: rawNid,
         nidIssueDate: data.nidIssueDate || "",
-        nidStatus: data.nidStatus || "Verified",
+        nidStatus: "Pending Review",
         fileUrl: data.nidFrontImage || data.fileUrl || "",
         nidFrontImage: data.nidFrontImage || "",
         nidBackImage: data.nidBackImage || "",
-        verificationStatus: "verified",
+        verificationStatus: "pending" as const,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        ...data,
       };
 
       docs.push(newRecord);
@@ -2318,11 +2561,11 @@ export class Database {
   // FAQs
   // ============================================
 
-  static getFaqs(): Faq[] {
+  static getFaqs(includeDrafts: boolean = false): Faq[] {
     this.ensureSeedData();
     const faqs = (this.inMemStore.get("faqs") || []) as Faq[];
     return [...faqs]
-      .filter((faq) => faq.status === "Published")
+      .filter((faq) => includeDrafts || faq.status === "Published")
       .sort((a, b) => (a.displayOrder || 0) - (b.displayOrder || 0));
   }
 
@@ -2455,10 +2698,11 @@ export class Database {
         email: user.email,
         role: user.role,
         fullName: user.fullName,
+        type: "access",
         tokenVersion: user.tokenVersion || 0,
       },
       JWT_SECRET,
-      { expiresIn: "2h" },
+      { algorithm: "HS256", expiresIn: "2h" },
     );
   }
 
@@ -2469,15 +2713,35 @@ export class Database {
         type: "refresh",
         tokenVersion: user.tokenVersion || 0,
       },
-      JWT_SECRET,
-      { expiresIn: "7d" },
+      JWT_REFRESH_SECRET,
+      { algorithm: "HS256", expiresIn: "7d" },
     );
   }
 
   static verifyToken(token: string): any {
     try {
-      return jwt.verify(token, JWT_SECRET);
-    } catch (error) {
+      const payload = jwt.verify(token, JWT_SECRET, {
+        algorithms: ["HS256"],
+      }) as Record<string, any>;
+      if (!payload || payload.type === "refresh") {
+        return null;
+      }
+      return payload;
+    } catch {
+      return null;
+    }
+  }
+
+  static verifyRefreshToken(token: string): any {
+    try {
+      const payload = jwt.verify(token, JWT_REFRESH_SECRET, {
+        algorithms: ["HS256"],
+      }) as Record<string, any>;
+      if (!payload || payload.type !== "refresh") {
+        return null;
+      }
+      return payload;
+    } catch {
       return null;
     }
   }
@@ -2549,22 +2813,26 @@ export class Database {
   private static async safeCreateIndexes(
     collection: Collection,
     indexes: any[],
+    options: { failClosed?: boolean } = {},
   ): Promise<void> {
     for (const indexDef of indexes) {
       try {
         await collection.createIndexes([indexDef]);
       } catch (error: any) {
-        const isConflict =
+        const isAlreadyExists =
           error?.code === 85 ||
-          error?.code === 11000 ||
           error?.codeName === "IndexOptionsConflict" ||
-          error?.codeName === "DuplicateKey" ||
           /already exists/i.test(error?.message || "");
-        if (isConflict) {
+        if (isAlreadyExists) {
           console.warn(
-            `Notice: Index ${indexDef.name || "unnamed"} on ${collection.collectionName} skipped due to existing index or data state.`,
+            `Notice: Index ${indexDef.name || "unnamed"} on ${collection.collectionName} already exists with compatible definition.`,
           );
           continue;
+        }
+        if (options.failClosed) {
+          throw new Error(
+            `CRITICAL_INDEX_CREATION_FAILED: Required index '${indexDef.name || "unnamed"}' on '${collection.collectionName}' failed (${error?.message || "unknown error"}).`,
+          );
         }
         console.warn(
           `Warning: Could not create index ${indexDef.name || "unnamed"}:`,
@@ -2602,7 +2870,9 @@ export class Database {
         {
           key: { citizenshipNumber: 1 },
           unique: true,
-          sparse: true,
+          partialFilterExpression: {
+            citizenshipNumber: { $type: "string", $gt: "" },
+          },
           name: "users_citizenship_number_unique",
         },
         { key: { role: 1, accountStatus: 1 }, name: "users_role_status" },
@@ -2614,13 +2884,17 @@ export class Database {
         {
           key: { citizenshipNumber: 1 },
           unique: true,
-          sparse: true,
+          partialFilterExpression: {
+            citizenshipNumber: { $type: "string", $gt: "" },
+          },
           name: "profiles_citizenship_unique",
         },
         {
           key: { nidNumber: 1 },
           unique: true,
-          sparse: true,
+          partialFilterExpression: {
+            nidNumber: { $type: "string", $gt: "" },
+          },
           name: "profiles_nid_number_unique",
         },
       ]);
@@ -2666,19 +2940,85 @@ export class Database {
         },
       ]);
 
-      // Votes indexes
-      await this.safeCreateIndexes(this.getCollection("votes"), [
-        {
-          key: { electionId: 1, anonymousVoterHash: 1 },
-          unique: true,
-          name: "votes_unique_per_election",
-        },
-        {
-          key: { electionId: 1, candidateId: 1 },
-          name: "votes_election_candidate",
-        },
-        { key: { timestamp: -1 }, name: "votes_timestamp" },
-      ]);
+      // Legacy votes archive indexes
+      await this.safeCreateIndexes(
+        this.getCollection("votes"),
+        [
+          {
+            key: { electionId: 1, anonymousVoterHash: 1 },
+            unique: true,
+            name: "votes_unique_per_election",
+          },
+          { key: { timestamp: -1 }, name: "votes_timestamp" },
+        ],
+        { failClosed: IS_PRODUCTION },
+      );
+
+      // Stage C: Election-scoped voter participation roll (fail-closed unique duplicate-vote guard)
+      await this.safeCreateIndexes(
+        this.getCollection("voter_participations"),
+        [
+          {
+            key: { electionId: 1, voterCommitmentHash: 1 },
+            unique: true,
+            name: "voter_participations_unique_per_election",
+          },
+          {
+            key: { electionId: 1, participationCode: 1 },
+            name: "voter_participations_code",
+          },
+        ],
+        { failClosed: true },
+      );
+
+      // Stage C: Unlinkable single-use voting tokens (ZERO voter/ballot linkage)
+      await this.safeCreateIndexes(
+        this.getCollection("voting_tokens"),
+        [
+          {
+            key: { tokenHash: 1 },
+            unique: true,
+            name: "voting_tokens_hash_unique",
+          },
+          {
+            key: { expiresAt: 1 },
+            expireAfterSeconds: 86400,
+            name: "voting_tokens_retention_expiry",
+          },
+        ],
+        { failClosed: true },
+      );
+
+      // Stage C: Anonymous sealed ballot box (NO candidateId, NO voterCommitmentHash)
+      await this.safeCreateIndexes(
+        this.getCollection("anonymous_ballots"),
+        [
+          { key: { id: 1 }, unique: true, name: "anonymous_ballots_id_unique" },
+          {
+            key: { ballotCommitHash: 1 },
+            unique: true,
+            name: "anonymous_ballots_commit_unique",
+          },
+          {
+            key: { electionId: 1, submittedBucket: 1 },
+            name: "anonymous_ballots_election_bucket",
+          },
+        ],
+        { failClosed: true },
+      );
+
+      // Stage C: Post-close sealed election tallies
+      await this.safeCreateIndexes(
+        this.getCollection("election_tallies"),
+        [
+          {
+            key: { electionId: 1 },
+            unique: true,
+            name: "election_tallies_election_unique",
+          },
+        ],
+        { failClosed: IS_PRODUCTION },
+      );
 
       // Audit logs indexes
       await this.safeCreateIndexes(this.getCollection("audit_logs"), [
@@ -2703,11 +3043,66 @@ export class Database {
         { key: { status: 1, createdAt: -1 }, name: "contact_status_created" },
       ]);
 
-      // Face verifications indexes
+      // Face verifications indexes (separate retention TTL from short voting-window expiresAt)
       await this.safeCreateIndexes(this.getCollection("face_verifications"), [
         { key: { userId: 1, electionId: 1 }, name: "face_user_election" },
         { key: { verificationStatus: 1 }, name: "face_status" },
-        { key: { expiresAt: 1 }, expireAfterSeconds: 0, name: "face_expiry" },
+        { key: { expiresAt: 1 }, name: "face_verification_expires" },
+        { key: { retentionExpiresAt: 1 }, expireAfterSeconds: 0, name: "face_retention_expiry" },
+      ]);
+
+      // Biometric encrypted templates vault indexes (strict modality separation: face vs fingerprint)
+      await this.safeCreateIndexes(
+        this.getCollection("biometric_templates"),
+        [
+          {
+            key: { userId: 1, modality: 1 },
+            unique: true,
+            name: "biometric_templates_user_modality_unique",
+          },
+          { key: { keyVersion: 1 }, name: "biometric_templates_key_version" },
+          { key: { modelVersion: 1 }, name: "biometric_templates_model_version" },
+        ],
+        { failClosed: IS_PRODUCTION },
+      );
+
+      // Stage E: WebAuthn / Platform Biometric Credentials, Challenges & Single-Use Assertions
+      await this.safeCreateIndexes(
+        this.getCollection("webauthn_credentials"),
+        [
+          { key: { credentialId: 1 }, unique: true, name: "webauthn_cred_id_unique" },
+          { key: { userId: 1, status: 1 }, name: "webauthn_cred_user_status" },
+        ],
+        { failClosed: IS_PRODUCTION },
+      );
+      await this.safeCreateIndexes(this.getCollection("webauthn_challenges"), [
+        { key: { id: 1 }, unique: true, name: "webauthn_challenge_id_unique" },
+        { key: { expiresAt: 1 }, expireAfterSeconds: 0, name: "webauthn_challenge_expiry" },
+      ]);
+      await this.safeCreateIndexes(this.getCollection("webauthn_assertions"), [
+        { key: { id: 1 }, unique: true, name: "webauthn_assertion_id_unique" },
+        { key: { userId: 1, electionId: 1 }, name: "webauthn_assertion_user_election" },
+        { key: { expiresAt: 1 }, expireAfterSeconds: 0, name: "webauthn_assertion_expiry" },
+      ]);
+
+      // Ephemeral server-issued PAD challenge indexes
+      await this.safeCreateIndexes(this.getCollection("face_challenges"), [
+        { key: { id: 1 }, unique: true, name: "face_challenges_id_unique" },
+        { key: { userId: 1, electionId: 1, status: 1 }, name: "face_challenges_user_election_status" },
+        { key: { expiresAt: 1 }, expireAfterSeconds: 0, name: "face_challenges_expiry" },
+      ]);
+
+      // Stage D: Shared frame-bundle replay hash indexes (multi-replica safe TTL)
+      await this.safeCreateIndexes(this.getCollection("replay_hashes"), [
+        { key: { hash: 1 }, unique: true, name: "replay_hashes_hash_unique" },
+        { key: { expiresAt: 1 }, expireAfterSeconds: 0, name: "replay_hashes_expiry" },
+      ]);
+
+      // Supervised fallback governance indexes
+      await this.safeCreateIndexes(this.getCollection("fallback_requests"), [
+        { key: { id: 1 }, unique: true, name: "fallback_requests_id_unique" },
+        { key: { userId: 1, electionId: 1 }, name: "fallback_requests_user_election" },
+        { key: { tokenHash: 1 }, sparse: true, name: "fallback_requests_token_hash" },
       ]);
 
       // Login attempts indexes
@@ -2718,6 +3113,9 @@ export class Database {
       console.log("✅ Database ready");
     } catch (error) {
       console.error("Error ensuring indexes:", error);
+      if (IS_PRODUCTION || String((error as any)?.message || "").includes("CRITICAL_INDEX_CREATION_FAILED")) {
+        throw error;
+      }
     }
   }
 
@@ -2907,18 +3305,83 @@ export class Database {
     try {
       if (this.db) {
         await this.deleteOne("users", { id } as Filter<User>);
-        await this.deleteOne("user_profiles", { userId: id } as Filter<UserProfile>);
-        await this.deleteOne("identity_documents", { userId: id } as Filter<IdentityDocument>);
-        await this.deleteOne("face_verifications", { userId: id } as Filter<FaceVerification>);
+        await this.deleteMany("user_profiles", { userId: id } as Filter<UserProfile>);
+        await this.deleteMany("identity_documents", { userId: id } as Filter<IdentityDocument>);
+        await this.deleteMany("face_verifications", { userId: id } as Filter<FaceVerification>);
+        await this.deleteMany("face_challenges", { userId: id } as Filter<any>);
+        await this.deleteMany("biometric_templates", { userId: id } as Filter<any>);
       }
       const users = (this.inMemStore.get("users") || []) as User[];
       this.inMemStore.set(
         "users",
         users.filter((u) => u.id !== id),
       );
+      for (const coll of [
+        "user_profiles",
+        "identity_documents",
+        "face_verifications",
+        "face_challenges",
+        "biometric_templates",
+      ]) {
+        const list = (this.inMemStore.get(coll) || []) as any[];
+        this.inMemStore.set(
+          coll,
+          list.filter((item) => item?.userId !== id),
+        );
+      }
       return true;
     } catch (error) {
       console.error("Error deleting user:", error);
+      return false;
+    }
+  }
+
+  static async deleteBiometricDataForUser(userId: string): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.deleteMany("face_verifications", { userId } as Filter<FaceVerification>);
+        await this.deleteMany("face_challenges", { userId } as Filter<any>);
+        await this.deleteMany("biometric_templates", { userId } as Filter<any>);
+      }
+      for (const coll of [
+        "face_verifications",
+        "face_challenges",
+        "biometric_templates",
+      ]) {
+        const list = (this.inMemStore.get(coll) || []) as any[];
+        this.inMemStore.set(
+          coll,
+          list.filter((item) => item?.userId !== userId),
+        );
+      }
+      await this.updateUser(userId, {
+        faceTemplate: [],
+        faceEmbedding: [],
+        encryptedFaceTemplate: null,
+        faceImage: "",
+        faceTemplateUpdatedAt: new Date().toISOString(),
+      } as any);
+      const profiles = (this.inMemStore.get("user_profiles") || []) as any[];
+      let profileChanged = false;
+      for (let i = 0; i < profiles.length; i++) {
+        if (profiles[i]?.userId === userId) {
+          profiles[i] = {
+            ...profiles[i],
+            faceTemplate: [],
+            faceEmbedding: [],
+            encryptedFaceTemplate: null,
+            faceImage: "",
+            updatedAt: new Date().toISOString(),
+          };
+          profileChanged = true;
+        }
+      }
+      if (profileChanged) {
+        await this.saveUserProfiles(profiles);
+      }
+      return true;
+    } catch (error) {
+      console.error("Error deleting biometric data for user:", error);
       return false;
     }
   }
@@ -2971,11 +3434,1113 @@ export class Database {
     }
   }
 
-  static saveOTPs(otps: OTPRecord[]): boolean {
+  static async saveOTPs(otps: OTPRecord[]): Promise<boolean> {
     try {
-      this.inMemStore.set("otps", otps);
+      const normalized = otps.map((o: any) => ({
+        ...o,
+        expiresAt:
+          o.expiresAt instanceof Date
+            ? o.expiresAt
+            : new Date(o.expiresAt || Date.now() + 10 * 60 * 1000),
+      }));
+      if (this.db) {
+        for (const o of normalized) {
+          await this.upsertOne("otps", { id: o.id }, o);
+        }
+      }
+      this.inMemStore.set("otps", normalized);
       return true;
     } catch {
+      return false;
+    }
+  }
+
+  static async getBiometricTemplateByUserId(
+    userId: string,
+    modality: "face" | "fingerprint" = "face",
+  ): Promise<any | null> {
+    if (this.db) {
+      const filter =
+        modality === "face"
+          ? { userId, $or: [{ modality: "face" }, { modality: { $exists: false } }] }
+          : { userId, modality };
+      const doc = await this.findOne<any>("biometric_templates", filter as any);
+      if (doc) return doc;
+    }
+    const existing = (this.inMemStore.get("biometric_templates") || []) as any[];
+    return (
+      existing.find(
+        (item) =>
+          item?.userId === userId &&
+          (modality === "face"
+            ? !item?.modality || item.modality === "face"
+            : item?.modality === modality),
+      ) || null
+    );
+  }
+
+  static async getAllBiometricTemplates(): Promise<any[]> {
+    if (this.db) {
+      return this.findAll<any>("biometric_templates");
+    }
+    return [...((this.inMemStore.get("biometric_templates") || []) as any[])];
+  }
+
+  static async upsertBiometricTemplate(envelope: any): Promise<boolean> {
+    try {
+      if (!envelope?.userId || !envelope?.id) return false;
+      const modality = envelope.modality || "face";
+      const normalized = { ...envelope, modality };
+      const existing = (this.inMemStore.get("biometric_templates") || []) as any[];
+      const idx = existing.findIndex(
+        (item) =>
+          item?.userId === normalized.userId &&
+          (item?.modality || "face") === modality,
+      );
+      if (idx >= 0) {
+        existing[idx] = normalized;
+      } else {
+        existing.push(normalized);
+      }
+      this.inMemStore.set("biometric_templates", existing);
+
+      if (this.db) {
+        await this.upsertOne(
+          "biometric_templates",
+          { userId: normalized.userId, modality } as any,
+          normalized,
+        );
+      }
+      return true;
+    } catch (error) {
+      console.error("Error upserting biometric template:", error);
+      return false;
+    }
+  }
+
+  static async compareAndSwapBiometricTemplate(
+    expectedId: string,
+    expectedUpdatedAt: string,
+    expectedKeyVersion: string,
+    replacement: any,
+  ): Promise<boolean> {
+    const modality = replacement.modality || "face";
+    const normalized = { ...replacement, modality };
+    if (!this.db) {
+      const existing = (this.inMemStore.get("biometric_templates") || []) as any[];
+      const idx = existing.findIndex(
+        (item) =>
+          item?.id === expectedId &&
+          item?.updatedAt === expectedUpdatedAt &&
+          item?.keyVersion === expectedKeyVersion,
+      );
+      if (idx < 0) return false;
+      existing[idx] = normalized;
+      this.inMemStore.set("biometric_templates", existing);
+      return true;
+    }
+    try {
+      const updated = await this.getCollection("biometric_templates").findOneAndUpdate(
+        {
+          id: expectedId,
+          updatedAt: expectedUpdatedAt,
+          keyVersion: expectedKeyVersion,
+        },
+        { $set: normalized },
+        { returnDocument: "after" },
+      );
+      if (!updated) return false;
+      const existing = (this.inMemStore.get("biometric_templates") || []) as any[];
+      const idx = existing.findIndex((item) => item?.id === expectedId);
+      if (idx >= 0) existing[idx] = normalized;
+      else existing.push(normalized);
+      this.inMemStore.set("biometric_templates", existing);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  static async upsertFallbackRequest(record: any): Promise<boolean> {
+    try {
+      if (!record?.id) return false;
+      const normalized = {
+        ...record,
+        tokenExpiresAt:
+          record.tokenExpiresAt === null || record.tokenExpiresAt === undefined
+            ? null
+            : record.tokenExpiresAt instanceof Date
+              ? record.tokenExpiresAt
+              : new Date(record.tokenExpiresAt),
+      };
+      if (this.db) {
+        await this.upsertOne("fallback_requests", { id: normalized.id } as any, normalized);
+      }
+      const list = (this.inMemStore.get("fallback_requests") || []) as any[];
+      const idx = list.findIndex((item) => item?.id === normalized.id);
+      if (idx >= 0) list[idx] = normalized;
+      else list.unshift(normalized);
+      this.inMemStore.set("fallback_requests", list);
+      return true;
+    } catch (error) {
+      console.error("Error upserting fallback request:", error);
+      return false;
+    }
+  }
+
+  static async getFallbackRequestById(requestId: string): Promise<any | null> {
+    if (this.db) {
+      const doc = await this.findOne<any>("fallback_requests", { id: requestId });
+      if (doc) return doc;
+    }
+    const list = (this.inMemStore.get("fallback_requests") || []) as any[];
+    return list.find((item) => item?.id === requestId) || null;
+  }
+
+  static async getFallbackRequests(
+    filter: Partial<{ userId: string; electionId: string; status: string }> = {},
+  ): Promise<any[]> {
+    const list = this.db
+      ? await this.findAll<any>("fallback_requests", filter as any)
+      : ((this.inMemStore.get("fallback_requests") || []) as any[]);
+    return list.filter((item) =>
+      Object.entries(filter).every(
+        ([key, val]) => val === undefined || item?.[key] === val,
+      ),
+    );
+  }
+
+  static async consumeFallbackRequestTokenAtomic(
+    tokenHash: string,
+    userId: string,
+    electionId: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    if (!this.db) {
+      const list = (this.inMemStore.get("fallback_requests") || []) as any[];
+      const mem = list.find(
+        (r) =>
+          r?.tokenHash === tokenHash &&
+          r?.userId === userId &&
+          r?.electionId === electionId &&
+          !r?.consumedAt &&
+          !r?.revokedAt &&
+          (r?.status === "Approved" || r?.status === "Appeal Approved") &&
+          r?.tokenExpiresAt &&
+          new Date(r.tokenExpiresAt).getTime() > now.getTime(),
+      );
+      if (!mem) return null;
+      mem.status = "Consumed";
+      mem.consumedAt = nowIso;
+      mem.updatedAt = nowIso;
+      this.inMemStore.set("fallback_requests", list);
+      return mem;
+    }
+
+    try {
+      // Enforce expiry, non-revocation, ownership, election binding, and unused state
+      // atomically inside MongoDB findOneAndUpdate — expired tokens are NEVER mutated!
+      const updated = await this.getCollection("fallback_requests").findOneAndUpdate(
+        {
+          tokenHash,
+          userId,
+          electionId,
+          consumedAt: null,
+          revokedAt: { $in: [null, undefined] },
+          status: { $in: ["Approved", "Appeal Approved"] },
+          $or: [
+            { tokenExpiresAt: { $gt: now } },
+            { tokenExpiresAt: { $gt: nowIso } },
+          ],
+        },
+        {
+          $set: {
+            status: "Consumed",
+            consumedAt: nowIso,
+            updatedAt: nowIso,
+          },
+        },
+        { returnDocument: "after" },
+      );
+      if (!updated) return null;
+      const clean = this.sanitizeDocument(updated);
+      const list = (this.inMemStore.get("fallback_requests") || []) as any[];
+      const idx = list.findIndex((r) => r?.id === clean.id);
+      if (idx >= 0) list[idx] = clean;
+      else list.unshift(clean);
+      this.inMemStore.set("fallback_requests", list);
+      return clean;
+    } catch (error) {
+      console.error("Error atomically consuming fallback token:", error);
+      return null;
+    }
+  }
+
+  static async upsertFaceChallenge(challenge: any): Promise<boolean> {
+    try {
+      if (!challenge?.id) return false;
+      const normalized = {
+        ...challenge,
+        expiresAt:
+          challenge.expiresAt instanceof Date
+            ? challenge.expiresAt
+            : new Date(challenge.expiresAt),
+      };
+      const list = (this.inMemStore.get("face_challenges") || []) as any[];
+      const idx = list.findIndex((c) => c?.id === normalized.id);
+      if (idx >= 0) list[idx] = normalized;
+      else list.unshift(normalized);
+      this.inMemStore.set("face_challenges", list);
+
+      if (this.db) {
+        await this.upsertOne("face_challenges", { id: normalized.id } as any, normalized);
+      }
+      return true;
+    } catch (error) {
+      console.error("Error upserting face challenge:", error);
+      return false;
+    }
+  }
+
+  static async getFaceChallengeById(challengeId: string): Promise<any | null> {
+    const list = (this.inMemStore.get("face_challenges") || []) as any[];
+    const mem = list.find((c) => c?.id === challengeId);
+    if (mem) return mem;
+    if (this.db) {
+      return this.findOne<any>("face_challenges", { id: challengeId });
+    }
+    return null;
+  }
+
+  static async supersedePendingChallenges(
+    userId: string,
+    electionId: string,
+  ): Promise<void> {
+    const list = (this.inMemStore.get("face_challenges") || []) as any[];
+    let changed = false;
+    for (const c of list) {
+      if (
+        c?.userId === userId &&
+        c?.electionId === electionId &&
+        c?.status === "Issued" &&
+        !c?.consumedAt
+      ) {
+        c.status = "Superseded";
+        changed = true;
+      }
+    }
+    if (changed) this.inMemStore.set("face_challenges", list);
+
+    if (this.db) {
+      await this.getCollection("face_challenges").updateMany(
+        { userId, electionId, status: "Issued", consumedAt: null },
+        { $set: { status: "Superseded" } },
+      );
+    }
+  }
+
+  static async consumeFaceChallengeAtomic(
+    challengeId: string,
+    userId: string,
+    electionId: string,
+    nonce: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    const list = (this.inMemStore.get("face_challenges") || []) as any[];
+    const mem = list.find(
+      (c) =>
+        c?.id === challengeId &&
+        c?.userId === userId &&
+        c?.electionId === electionId &&
+        c?.nonce === nonce &&
+        c?.status === "Issued" &&
+        !c?.consumedAt &&
+        new Date(c.expiresAt).getTime() > now.getTime(),
+    );
+
+    if (!this.db) {
+      if (!mem) return null;
+      mem.status = "Consumed";
+      mem.consumedAt = nowIso;
+      this.inMemStore.set("face_challenges", list);
+      return mem;
+    }
+
+    if (mem) {
+      mem.status = "Consumed";
+      mem.consumedAt = nowIso;
+      this.inMemStore.set("face_challenges", list);
+    }
+
+    try {
+      const updated = await this.getCollection("face_challenges").findOneAndUpdate(
+        {
+          id: challengeId,
+          userId,
+          electionId,
+          nonce,
+          status: "Issued",
+          consumedAt: null,
+          expiresAt: { $gt: now },
+        },
+        { $set: { status: "Consumed", consumedAt: nowIso } },
+        { returnDocument: "after" },
+      );
+      return updated ? this.sanitizeDocument(updated) : null;
+    } catch (error) {
+      console.error("Error atomically consuming face challenge:", error);
+      return null;
+    }
+  }
+
+  static async upsertFaceVerification(record: any): Promise<boolean> {
+    try {
+      if (!record?.id) return false;
+      const retentionDays = Math.max(
+        1,
+        Number(process.env.BIOMETRIC_RETENTION_DAYS || 90),
+      );
+      const normalized: any = {
+        ...record,
+        expiresAt:
+          record.expiresAt === null || record.expiresAt === undefined
+            ? null
+            : record.expiresAt instanceof Date
+              ? record.expiresAt
+              : new Date(record.expiresAt),
+        retentionExpiresAt:
+          record.retentionExpiresAt instanceof Date
+            ? record.retentionExpiresAt
+            : record.retentionExpiresAt
+              ? new Date(record.retentionExpiresAt)
+              : new Date(Date.now() + retentionDays * 24 * 60 * 60 * 1000),
+      };
+
+      const existing = (this.inMemStore.get("face_verifications") || []) as any[];
+      const idx = existing.findIndex((item) => item.id === normalized.id);
+      if (idx >= 0) {
+        existing[idx] = normalized;
+      } else {
+        existing.unshift(normalized);
+      }
+      this.inMemStore.set("face_verifications", existing);
+
+      if (this.db) {
+        await this.upsertOne("face_verifications", { id: normalized.id }, normalized);
+      }
+      return true;
+    } catch (error) {
+      console.error("Error upserting face verification:", error);
+      return false;
+    }
+  }
+
+  static async consumeFaceVerificationAtomic(
+    verificationId: string,
+    userId?: string,
+    electionId?: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    if (!this.db) {
+      const existing = (this.inMemStore.get("face_verifications") || []) as any[];
+      const memRecord = existing.find((entry) => {
+        if (entry.id !== verificationId) return false;
+        if (userId && entry.userId !== userId) return false;
+        if (electionId && entry.electionId !== electionId) return false;
+        if (entry.consumedAt) return false;
+        if (
+          entry.verificationStatus !== "Verified" ||
+          entry.verificationResult !== "Passed"
+        ) {
+          return false;
+        }
+        // Fail closed: expiresAt MUST be non-null and strictly in the future
+        if (!entry.expiresAt || new Date(entry.expiresAt).getTime() <= now.getTime()) {
+          return false;
+        }
+        return true;
+      });
+      if (!memRecord) return null;
+      memRecord.consumedAt = nowIso;
+      memRecord.verificationStatus = "Consumed";
+      this.inMemStore.set("face_verifications", existing);
+      return memRecord;
+    }
+
+    try {
+      const filter: Record<string, any> = {
+        id: verificationId,
+        verificationStatus: "Verified",
+        verificationResult: "Passed",
+        consumedAt: null,
+        $or: [
+          { expiresAt: { $gt: now } },
+          { expiresAt: { $gt: nowIso } },
+        ],
+      };
+      if (userId) filter.userId = userId;
+      if (electionId) filter.electionId = electionId;
+
+      const updated = await this.getCollection("face_verifications").findOneAndUpdate(
+        filter,
+        {
+          $set: {
+            consumedAt: nowIso,
+            verificationStatus: "Consumed",
+          },
+        },
+        { returnDocument: "after" },
+      );
+      if (!updated) return null;
+      const clean = this.sanitizeDocument(updated);
+      const existing = (this.inMemStore.get("face_verifications") || []) as any[];
+      const idx = existing.findIndex((e) => e?.id === clean.id);
+      if (idx >= 0) existing[idx] = clean;
+      else existing.unshift(clean);
+      this.inMemStore.set("face_verifications", existing);
+      return clean;
+    } catch (error) {
+      console.error("Error atomically consuming face verification:", error);
+      return null;
+    }
+  }
+
+  // ============================================
+  // STAGE C: BALLOT ANONYMITY & PARTICIPATION ROLL
+  // ============================================
+
+  static async hasVoterParticipated(
+    electionId: string,
+    keyedCommitmentHash: string,
+    legacyCommitmentHash?: string,
+  ): Promise<boolean> {
+    const hashes = legacyCommitmentHash
+      ? [keyedCommitmentHash, legacyCommitmentHash]
+      : [keyedCommitmentHash];
+
+    if (this.db) {
+      const existingPart = await this.findOne<VoterParticipation>(
+        "voter_participations",
+        {
+          electionId,
+          voterCommitmentHash: { $in: hashes },
+        } as any,
+      );
+      if (existingPart) return true;
+
+      // Backward compatibility: check historical archived `votes` collection
+      const existingLegacy = await this.findOne<Vote>("votes", {
+        electionId,
+        anonymousVoterHash: { $in: hashes },
+      } as any);
+      return Boolean(existingLegacy);
+    }
+
+    const parts = (this.inMemStore.get("voter_participations") ||
+      []) as VoterParticipation[];
+    if (
+      parts.some(
+        (p) =>
+          p.electionId === electionId && hashes.includes(p.voterCommitmentHash),
+      )
+    ) {
+      return true;
+    }
+    const legacyVotes = (this.inMemStore.get("votes") || []) as Vote[];
+    return legacyVotes.some(
+      (v) => v.electionId === electionId && hashes.includes(v.anonymousVoterHash),
+    );
+  }
+
+  static async insertVoterParticipationAtomic(
+    record: VoterParticipation,
+  ): Promise<boolean> {
+    const parts = (this.inMemStore.get("voter_participations") ||
+      []) as VoterParticipation[];
+
+    if (!this.db) {
+      // Synchronous check-and-insert so concurrent in-process callers cannot double-participate
+      const duplicate = parts.some(
+        (p) =>
+          p.electionId === record.electionId &&
+          p.voterCommitmentHash === record.voterCommitmentHash,
+      );
+      if (duplicate) return false;
+      parts.push(record);
+      this.inMemStore.set("voter_participations", parts);
+      return true;
+    }
+
+    try {
+      await this.getCollection("voter_participations").insertOne(record as any);
+      parts.push(record);
+      this.inMemStore.set("voter_participations", parts);
+      return true;
+    } catch (err: any) {
+      if (err?.code === 11000 || /E11000|duplicate key/i.test(err?.message || "")) {
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  static async rollbackVoterParticipation(participationId: string): Promise<void> {
+    try {
+      if (this.db) {
+        await this.deleteOne("voter_participations", {
+          id: participationId,
+        } as any);
+      }
+      const parts = (this.inMemStore.get("voter_participations") ||
+        []) as VoterParticipation[];
+      this.inMemStore.set(
+        "voter_participations",
+        parts.filter((p) => p.id !== participationId),
+      );
+    } catch (error) {
+      console.error("Error rolling back voter participation:", error);
+    }
+  }
+
+  static async getVoterParticipations(
+    electionId?: string,
+  ): Promise<VoterParticipation[]> {
+    const list = this.db
+      ? await this.findAll<VoterParticipation>(
+          "voter_participations",
+          (electionId ? { electionId } : {}) as any,
+        )
+      : ((this.inMemStore.get("voter_participations") ||
+          []) as VoterParticipation[]);
+    return electionId ? list.filter((p) => p.electionId === electionId) : list;
+  }
+
+  static getVoterParticipationsSync(electionId?: string): VoterParticipation[] {
+    const list = (this.inMemStore.get("voter_participations") ||
+      []) as VoterParticipation[];
+    return electionId ? list.filter((p) => p.electionId === electionId) : list;
+  }
+
+  static async insertVotingToken(token: VotingToken): Promise<boolean> {
+    const normalized: VotingToken = {
+      tokenHash: token.tokenHash,
+      electionId: token.electionId,
+      expiresAt:
+        token.expiresAt instanceof Date
+          ? token.expiresAt
+          : new Date(token.expiresAt),
+      consumedAt: null,
+    };
+
+    try {
+      if (this.db) {
+        await this.getCollection("voting_tokens").insertOne(normalized as any);
+      }
+      const tokens = (this.inMemStore.get("voting_tokens") || []) as VotingToken[];
+      tokens.push(normalized);
+      this.inMemStore.set("voting_tokens", tokens);
+      return true;
+    } catch (error) {
+      console.error("Error inserting unlinkable voting token:", error);
+      return false;
+    }
+  }
+
+  static async consumeVotingTokenAtomic(
+    tokenHash: string,
+    electionId: string,
+  ): Promise<VotingToken | null> {
+    const now = new Date();
+
+    if (!this.db) {
+      const tokens = (this.inMemStore.get("voting_tokens") || []) as VotingToken[];
+      const match = tokens.find(
+        (t) =>
+          t.tokenHash === tokenHash &&
+          t.electionId === electionId &&
+          !t.consumedAt &&
+          new Date(t.expiresAt).getTime() > now.getTime(),
+      );
+      if (!match) return null;
+      match.consumedAt = now;
+      this.inMemStore.set("voting_tokens", tokens);
+      return match;
+    }
+
+    try {
+      const updated = await this.getCollection("voting_tokens").findOneAndUpdate(
+        {
+          tokenHash,
+          electionId,
+          consumedAt: null,
+          expiresAt: { $gt: now },
+        },
+        { $set: { consumedAt: now } },
+        { returnDocument: "after" },
+      );
+      if (!updated) return null;
+      const clean = this.sanitizeDocument(updated) as VotingToken;
+      const tokens = (this.inMemStore.get("voting_tokens") || []) as VotingToken[];
+      const idx = tokens.findIndex((t) => t.tokenHash === tokenHash);
+      if (idx >= 0) tokens[idx] = clean;
+      this.inMemStore.set("voting_tokens", tokens);
+      return clean;
+    } catch (error) {
+      console.error("Error atomically consuming voting token:", error);
+      return null;
+    }
+  }
+
+  static async rollbackVotingTokenConsumption(
+    tokenHash: string,
+    electionId: string,
+  ): Promise<void> {
+    try {
+      if (this.db) {
+        await this.getCollection("voting_tokens").updateOne(
+          { tokenHash, electionId },
+          { $set: { consumedAt: null } },
+        );
+      }
+      const tokens = (this.inMemStore.get("voting_tokens") || []) as VotingToken[];
+      const match = tokens.find(
+        (t) => t.tokenHash === tokenHash && t.electionId === electionId,
+      );
+      if (match) {
+        match.consumedAt = null;
+        this.inMemStore.set("voting_tokens", tokens);
+      }
+    } catch (error) {
+      console.error("Error rolling back voting token consumption:", error);
+    }
+  }
+
+  static async insertAnonymousBallot(ballot: AnonymousBallot): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.getCollection("anonymous_ballots").insertOne(ballot as any);
+      }
+      const ballots = (this.inMemStore.get("anonymous_ballots") ||
+        []) as AnonymousBallot[];
+      ballots.push(ballot);
+      this.inMemStore.set("anonymous_ballots", ballots);
+      return true;
+    } catch (error) {
+      console.error("Error inserting anonymous ballot:", error);
+      return false;
+    }
+  }
+
+  static async getAnonymousBallots(
+    electionId?: string,
+  ): Promise<AnonymousBallot[]> {
+    const list = this.db
+      ? await this.findAll<AnonymousBallot>(
+          "anonymous_ballots",
+          (electionId ? { electionId } : {}) as any,
+        )
+      : ((this.inMemStore.get("anonymous_ballots") || []) as AnonymousBallot[]);
+    return electionId ? list.filter((b) => b.electionId === electionId) : list;
+  }
+
+  static getAnonymousBallotsSync(electionId?: string): AnonymousBallot[] {
+    const list = (this.inMemStore.get("anonymous_ballots") ||
+      []) as AnonymousBallot[];
+    return electionId ? list.filter((b) => b.electionId === electionId) : list;
+  }
+
+  static async saveElectionTally(tally: ElectionTally): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.upsertOne(
+          "election_tallies",
+          { electionId: tally.electionId } as any,
+          tally as any,
+        );
+      }
+      const tallies = (this.inMemStore.get("election_tallies") ||
+        []) as ElectionTally[];
+      const idx = tallies.findIndex((t) => t.electionId === tally.electionId);
+      if (idx >= 0) tallies[idx] = tally;
+      else tallies.push(tally);
+      this.inMemStore.set("election_tallies", tallies);
+      return true;
+    } catch (error) {
+      console.error("Error saving election tally:", error);
+      return false;
+    }
+  }
+
+  static async getElectionTally(
+    electionId: string,
+  ): Promise<ElectionTally | null> {
+    if (this.db) {
+      const doc = await this.findOne<ElectionTally>("election_tallies", {
+        electionId,
+      } as any);
+      if (doc) return doc;
+    }
+    const tallies = (this.inMemStore.get("election_tallies") ||
+      []) as ElectionTally[];
+    return tallies.find((t) => t.electionId === electionId) || null;
+  }
+
+  static async incrementElectionTurnoutAtomic(
+    electionId: string,
+  ): Promise<number> {
+    if (this.db) {
+      try {
+        const updated = await this.getCollection("elections").findOneAndUpdate(
+          { id: electionId },
+          { $inc: { totalVotes: 1 } },
+          { returnDocument: "after" },
+        );
+        if (updated) {
+          const elections = this.getElections();
+          const idx = elections.findIndex((e) => e.id === electionId);
+          if (idx >= 0) {
+            (elections[idx] as any).totalVotes = (updated as any).totalVotes;
+          }
+          return Number((updated as any).totalVotes || 1);
+        }
+      } catch (err) {
+        console.error("Error atomically incrementing election turnout:", err);
+      }
+    }
+    const elections = this.getElections();
+    const el = elections.find((e) => e.id === electionId);
+    if (el) {
+      (el as any).totalVotes = ((el as any).totalVotes || 0) + 1;
+      return (el as any).totalVotes;
+    }
+    return 1;
+  }
+
+  // ============================================
+  // STAGE D: SHARED FRAME REPLAY HASH STORE
+  // ============================================
+
+  static async hasReplayHash(hash: string): Promise<boolean> {
+    const now = new Date();
+    if (this.db) {
+      const doc = await this.findOne<any>("replay_hashes", {
+        hash,
+        expiresAt: { $gt: now },
+      } as any);
+      if (doc) return true;
+    }
+    const list = (this.inMemStore.get("replay_hashes") || []) as Array<{
+      hash: string;
+      expiresAt: Date;
+    }>;
+    const valid = list.filter((e) => new Date(e.expiresAt).getTime() > now.getTime());
+    if (valid.length !== list.length) {
+      this.inMemStore.set("replay_hashes", valid);
+    }
+    return valid.some((e) => e.hash === hash);
+  }
+
+  static async recordReplayHash(hash: string, ttlMs: number): Promise<void> {
+    const expiresAt = new Date(Date.now() + ttlMs);
+    const list = (this.inMemStore.get("replay_hashes") || []) as Array<{
+      hash: string;
+      expiresAt: Date;
+    }>;
+    const nowMs = Date.now();
+    const pruned = list.filter((e) => new Date(e.expiresAt).getTime() > nowMs && e.hash !== hash);
+    pruned.push({ hash, expiresAt });
+    this.inMemStore.set("replay_hashes", pruned);
+
+    if (this.db) {
+      try {
+        await this.upsertOne("replay_hashes", { hash } as any, { hash, expiresAt } as any);
+      } catch {
+        // Ignore race duplicates
+      }
+    }
+  }
+
+  // ============================================
+  // STAGE E: WEBAUTHN & FINGERPRINT STORAGE
+  // ============================================
+
+  static async upsertWebAuthnCredential(record: any): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.upsertOne("webauthn_credentials", { id: record.id } as any, record);
+      }
+      const list = (this.inMemStore.get("webauthn_credentials") || []) as any[];
+      const idx = list.findIndex(
+        (c) => c.id === record.id || c.credentialId === record.credentialId,
+      );
+      if (idx >= 0) list[idx] = record;
+      else list.unshift(record);
+      this.inMemStore.set("webauthn_credentials", list);
+      return true;
+    } catch (error) {
+      console.error("Error upserting WebAuthn credential:", error);
+      return false;
+    }
+  }
+
+  static async getWebAuthnCredentialsByUser(userId: string): Promise<any[]> {
+    if (this.db) {
+      return this.findAll<any>("webauthn_credentials", { userId } as any);
+    }
+    const list = (this.inMemStore.get("webauthn_credentials") || []) as any[];
+    return list.filter((c) => c.userId === userId);
+  }
+
+  static async getWebAuthnCredentialById(
+    credentialId: string,
+    userId: string,
+  ): Promise<any | null> {
+    if (this.db) {
+      return this.findOne<any>("webauthn_credentials", {
+        credentialId,
+        userId,
+      } as any);
+    }
+    const list = (this.inMemStore.get("webauthn_credentials") || []) as any[];
+    return (
+      list.find((c) => c.credentialId === credentialId && c.userId === userId) ||
+      null
+    );
+  }
+
+  static async upsertWebAuthnChallenge(record: any): Promise<boolean> {
+    try {
+      const normalized = {
+        ...record,
+        expiresAt:
+          record.expiresAt instanceof Date
+            ? record.expiresAt
+            : new Date(record.expiresAt),
+      };
+      if (this.db) {
+        await this.upsertOne("webauthn_challenges", { id: normalized.id } as any, normalized);
+      }
+      const list = (this.inMemStore.get("webauthn_challenges") || []) as any[];
+      const idx = list.findIndex((c) => c.id === normalized.id);
+      if (idx >= 0) list[idx] = normalized;
+      else list.unshift(normalized);
+      this.inMemStore.set("webauthn_challenges", list);
+      return true;
+    } catch (error) {
+      console.error("Error upserting WebAuthn challenge:", error);
+      return false;
+    }
+  }
+
+  static async consumeWebAuthnChallengeAtomic(
+    challengeId: string,
+    userId: string,
+    purpose: "register" | "authenticate",
+    electionId?: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    if (!this.db) {
+      const list = (this.inMemStore.get("webauthn_challenges") || []) as any[];
+      const found = list.find(
+        (c) =>
+          c.id === challengeId &&
+          c.userId === userId &&
+          c.purpose === purpose &&
+          (!electionId || c.electionId === electionId) &&
+          !c.consumedAt &&
+          new Date(c.expiresAt).getTime() > now.getTime(),
+      );
+      if (!found) return null;
+      found.consumedAt = now;
+      this.inMemStore.set("webauthn_challenges", list);
+      return found;
+    }
+
+    try {
+      const filter: Record<string, any> = {
+        id: challengeId,
+        userId,
+        purpose,
+        consumedAt: null,
+        expiresAt: { $gt: now },
+      };
+      if (electionId) filter.electionId = electionId;
+      const updated = await this.getCollection("webauthn_challenges").findOneAndUpdate(
+        filter,
+        { $set: { consumedAt: now } },
+        { returnDocument: "after" },
+      );
+      return updated ? this.sanitizeDocument(updated) : null;
+    } catch (error) {
+      console.error("Error consuming WebAuthn challenge:", error);
+      return null;
+    }
+  }
+
+  static async upsertWebAuthnAssertion(record: any): Promise<boolean> {
+    try {
+      const normalized = {
+        ...record,
+        expiresAt:
+          record.expiresAt instanceof Date
+            ? record.expiresAt
+            : new Date(record.expiresAt),
+      };
+      if (this.db) {
+        await this.upsertOne("webauthn_assertions", { id: normalized.id } as any, normalized);
+      }
+      const list = (this.inMemStore.get("webauthn_assertions") || []) as any[];
+      const idx = list.findIndex((a) => a.id === normalized.id);
+      if (idx >= 0) list[idx] = normalized;
+      else list.unshift(normalized);
+      this.inMemStore.set("webauthn_assertions", list);
+      return true;
+    } catch (error) {
+      console.error("Error upserting WebAuthn assertion:", error);
+      return false;
+    }
+  }
+
+  static async getUsableWebAuthnAssertion(
+    assertionId: string,
+    userId: string,
+    electionId: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    if (this.db) {
+      const doc = await this.findOne<any>("webauthn_assertions", {
+        id: assertionId,
+        userId,
+        electionId,
+        consumedAt: null,
+        expiresAt: { $gt: now },
+      } as any);
+      return doc || null;
+    }
+    const list = (this.inMemStore.get("webauthn_assertions") || []) as any[];
+    return (
+      list.find(
+        (a) =>
+          a.id === assertionId &&
+          a.userId === userId &&
+          a.electionId === electionId &&
+          !a.consumedAt &&
+          new Date(a.expiresAt).getTime() > now.getTime(),
+      ) || null
+    );
+  }
+
+  static async consumeWebAuthnAssertionAtomic(
+    assertionId: string,
+    userId: string,
+    electionId: string,
+  ): Promise<any | null> {
+    const now = new Date();
+    const nowIso = now.toISOString();
+    if (!this.db) {
+      const list = (this.inMemStore.get("webauthn_assertions") || []) as any[];
+      const found = list.find(
+        (a) =>
+          a.id === assertionId &&
+          a.userId === userId &&
+          a.electionId === electionId &&
+          !a.consumedAt &&
+          new Date(a.expiresAt).getTime() > now.getTime(),
+      );
+      if (!found) return null;
+      found.consumedAt = nowIso;
+      this.inMemStore.set("webauthn_assertions", list);
+      return found;
+    }
+
+    try {
+      const updated = await this.getCollection("webauthn_assertions").findOneAndUpdate(
+        {
+          id: assertionId,
+          userId,
+          electionId,
+          consumedAt: null,
+          expiresAt: { $gt: now },
+        },
+        { $set: { consumedAt: nowIso } },
+        { returnDocument: "after" },
+      );
+      if (!updated) return null;
+      return this.sanitizeDocument(updated);
+    } catch (error) {
+      console.error("Error consuming WebAuthn assertion:", error);
+      return null;
+    }
+  }
+
+  static async deleteFingerprintAndWebAuthnDataForUser(userId: string): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.deleteMany("webauthn_credentials", { userId } as any);
+        await this.deleteMany("webauthn_challenges", { userId } as any);
+        await this.deleteMany("webauthn_assertions", { userId } as any);
+        await this.deleteMany("biometric_templates", {
+          userId,
+          modality: "fingerprint",
+        } as any);
+        await this.getCollection("user_profiles").updateMany(
+          { userId },
+          {
+            $set: {
+              fingerprintImage: "",
+              fingerprintLeftImage: "",
+              fingerprintRightImage: "",
+              fingerprintHash: "",
+            },
+          },
+        );
+      }
+      for (const coll of [
+        "webauthn_credentials",
+        "webauthn_challenges",
+        "webauthn_assertions",
+      ]) {
+        const list = (this.inMemStore.get(coll) || []) as any[];
+        this.inMemStore.set(
+          coll,
+          list.filter((item) => item?.userId !== userId),
+        );
+      }
+      const templates = (this.inMemStore.get("biometric_templates") || []) as any[];
+      this.inMemStore.set(
+        "biometric_templates",
+        templates.filter(
+          (t) => !(t?.userId === userId && t?.modality === "fingerprint"),
+        ),
+      );
+      await this.updateUser(userId, {
+        fingerprintImage: "",
+        fingerprintLeftImage: "",
+        fingerprintRightImage: "",
+        fingerprintHash: "",
+      } as any);
+      const profiles = (this.inMemStore.get("user_profiles") || []) as any[];
+      for (let i = 0; i < profiles.length; i++) {
+        if (profiles[i]?.userId === userId) {
+          profiles[i] = {
+            ...profiles[i],
+            fingerprintImage: "",
+            fingerprintLeftImage: "",
+            fingerprintRightImage: "",
+            fingerprintHash: "",
+          };
+        }
+      }
+      this.inMemStore.set("user_profiles", profiles);
+      return true;
+    } catch (error) {
+      console.error("Error deleting fingerprint/WebAuthn data:", error);
       return false;
     }
   }
@@ -2984,12 +4549,21 @@ export class Database {
     records: FaceVerification[],
   ): Promise<boolean> {
     try {
+      const normalized = records.map((r: any) => ({
+        ...r,
+        expiresAt:
+          r.expiresAt === null || r.expiresAt === undefined
+            ? null
+            : r.expiresAt instanceof Date
+              ? r.expiresAt
+              : new Date(r.expiresAt),
+      }));
       if (this.db) {
-        for (const r of records) {
+        for (const r of normalized) {
           await this.upsertOne("face_verifications", { id: r.id }, r);
         }
       }
-      this.inMemStore.set("face_verifications", records);
+      this.inMemStore.set("face_verifications", normalized);
       return true;
     } catch {
       return false;
@@ -3012,8 +4586,13 @@ export class Database {
     }
   }
 
-  static saveNotifications(notifications: Notification[]): boolean {
+  static async saveNotifications(notifications: Notification[]): Promise<boolean> {
     try {
+      if (this.db) {
+        for (const n of notifications) {
+          await this.upsertOne("notifications", { id: n.id }, n);
+        }
+      }
       this.inMemStore.set("notifications", notifications);
       return true;
     } catch {
@@ -3112,11 +4691,37 @@ export class Database {
     status: "valid" | "warning" | "invalid";
     checks: string[];
   } {
-    this.addTimelineEvent("Integrity audit completed", "success", "Key Vault");
-    return {
-      status: "valid",
-      checks: ["Local registry integrity check passed."],
-    };
+    const checks: string[] = [];
+    let status: "valid" | "warning" | "invalid" = "valid";
+    const votes = this.getVotes();
+    const seenPairs = new Set<string>();
+    let duplicateCount = 0;
+    let unsignedCount = 0;
+
+    for (const v of votes) {
+      const pair = `${v.electionId}:${v.anonymousVoterHash}`;
+      if (seenPairs.has(pair)) duplicateCount++;
+      seenPairs.add(pair);
+      if (!v.sha256Hash || !v.digitalSignature || !v.encryptedBallot) {
+        unsignedCount++;
+      }
+    }
+
+    if (duplicateCount > 0 || unsignedCount > 0) {
+      status = "invalid";
+      if (duplicateCount > 0) checks.push(`Detected ${duplicateCount} duplicate voter-election ballot pair(s).`);
+      if (unsignedCount > 0) checks.push(`Detected ${unsignedCount} ballot(s) missing cryptographic signature or ciphertext.`);
+    } else {
+      checks.push(`Verified ${votes.length} stored ballot record(s) have unique election commitments and cryptographic signatures.`);
+    }
+
+    if (!this.isConnected && IS_PRODUCTION) {
+      status = "invalid";
+      checks.push("Authoritative MongoDB connection is not active.");
+    }
+
+    this.addTimelineEvent(`Integrity audit completed (${status})`, status === "valid" ? "success" : "alert", "Key Vault");
+    return { status, checks };
   }
 
   static getConfig(): Record<string, any> {
@@ -3124,9 +4729,20 @@ export class Database {
     return (this.inMemStore.get("system_config") || {}) as Record<string, any>;
   }
 
-  static saveConfig(config: Record<string, any>): boolean {
-    this.inMemStore.set("system_config", config);
-    return true;
+  static async saveConfig(config: Record<string, any>): Promise<boolean> {
+    try {
+      if (this.db) {
+        await this.upsertOne("system_config", { id: "global" } as any, {
+          id: "global",
+          ...config,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+      this.inMemStore.set("system_config", config);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   static async getUserPreferences(userId: string): Promise<any> {
@@ -3282,34 +4898,62 @@ export class Database {
 
   static async getRecentVerificationAttempts(
     userId: string,
-    hours: number = 24,
+    windowMs: number = 24 * 3600 * 1000,
   ): Promise<any[]> {
-    const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
-    const verifications = await this.getFaceVerifications();
-    return verifications.filter(
-      (r: any) =>
-        r.userId === userId &&
-        (r.verificationTimestamp || r.verificationTime) >= cutoff,
-    );
+    // Backwards-compatible safeguard: small values (<= 168) represent hours; larger values are milliseconds
+    const effectiveMs = windowMs <= 168 ? windowMs * 3600 * 1000 : windowMs;
+    const cutoffMs = Date.now() - effectiveMs;
+    const attempts = (this.inMemStore.get("face_verification_attempts") || []) as any[];
+    const verifications = (await this.getFaceVerifications()) as any[];
+    const combined = [...attempts, ...verifications];
+    return combined.filter((r: any) => {
+      if (!r || typeof r !== "object" || r.userId !== userId) return false;
+      const ts = new Date(
+        r.timestamp || r.verificationTimestamp || r.verificationTime || r.createdAt || 0,
+      ).getTime();
+      return !Number.isNaN(ts) && ts >= cutoffMs;
+    });
   }
 
   static async recordVerificationAttempt(
-    attempt: any,
-    electionId: any,
-    p0: boolean,
+    userIdOrAttempt: any,
+    electionId?: string,
+    passed?: boolean,
   ): Promise<boolean> {
-    const verifications = await this.getFaceVerifications();
-    verifications.push(attempt);
-    return this.saveFaceVerifications(verifications);
+    const record =
+      typeof userIdOrAttempt === "string"
+        ? {
+            id: this.createId("fva"),
+            userId: userIdOrAttempt,
+            electionId: electionId || "",
+            passed: Boolean(passed),
+            verificationResult: passed ? "Passed" : "Failed",
+            verificationStatus: passed ? "Verified" : "Rejected",
+            timestamp: new Date().toISOString(),
+          }
+        : {
+            id: userIdOrAttempt?.id || this.createId("fva"),
+            timestamp: new Date().toISOString(),
+            ...userIdOrAttempt,
+          };
+
+    const attempts = (this.inMemStore.get("face_verification_attempts") || []) as any[];
+    attempts.push(record);
+    this.inMemStore.set("face_verification_attempts", attempts);
+    if (this.db) {
+      await this.insertOne("face_verification_attempts", record);
+    }
+    return true;
   }
 
   static async getFailedVerificationCount(
     userId: string,
-    hours: number = 24,
+    windowMs: number = 24 * 3600 * 1000,
   ): Promise<number> {
-    const attempts = await this.getRecentVerificationAttempts(userId, hours);
+    const attempts = await this.getRecentVerificationAttempts(userId, windowMs);
     return attempts.filter(
       (r: any) =>
+        r.passed === false ||
         r.verificationResult === "Failed" ||
         r.verificationStatus === "Rejected",
     ).length;

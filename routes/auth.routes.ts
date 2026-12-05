@@ -11,16 +11,17 @@ export const createAuthRouter = (authenticateToken: any, requireRoles: any) => {
   router.get("/check-availability", authController.checkAvailability);
   router.post("/register", authController.register);
   router.post("/login", authController.login);
+  router.post("/admin-login", authController.adminLogin);
   router.get("/me", authenticateToken, authController.me);
   router.post("/logout", authenticateToken, authController.logout);
   router.post("/otp/send", authController.otpSend);
   router.post("/otp/verify", authController.otpVerify);
   router.post("/forgot-password", authController.forgotPassword);
   router.post("/reset-password", authController.resetPassword);
-  router.post("/submit-nid", authController.submitNid);
-  router.post("/nid", authController.submitNid);
-  router.post("/submit-citizenship", authController.submitCitizenship);
-  router.post("/citizenship", authController.submitCitizenship);
+  router.post("/submit-nid", authenticateToken, authController.submitNid);
+  router.post("/nid", authenticateToken, authController.submitNid);
+  router.post("/submit-citizenship", authenticateToken, authController.submitCitizenship);
+  router.post("/citizenship", authenticateToken, authController.submitCitizenship);
 
   return router;
 };

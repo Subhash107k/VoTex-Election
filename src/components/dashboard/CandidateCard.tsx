@@ -53,12 +53,16 @@ export default function CandidateCard({
             <img
               src={photo}
               alt={name}
+              loading="lazy"
+              decoding="async"
               className="h-20 w-20 rounded-2xl object-cover ring-2 ring-blue-500/30 group-hover:ring-blue-500/60 transition-all shadow-md"
             />
             {partyLogo && (
               <img
                 src={partyLogo}
                 alt={partyName}
+                loading="lazy"
+                decoding="async"
                 className="absolute -bottom-2 -right-2 h-8 w-8 rounded-full border-2 border-slate-900 object-cover shadow-md"
               />
             )}

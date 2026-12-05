@@ -1,16 +1,43 @@
 import { AuditService } from "./audit.service.js";
 import { Database } from "../src/db/dbService.js";
 
+const rateBuckets = new Map<string, number[]>();
+
+const ADMIN_PERMISSIONS = new Set([
+  "face_verification:stats",
+  "face_verification:batch",
+  "audit:read",
+]);
+
 export class SecurityService {
   static async checkRateLimit(
     userId: string,
     action: string,
     options: { maxAttempts: number; windowMs: number },
   ) {
-    return {
-      allowed: true,
-      retryAfter: 0,
-    };
+    const now = Date.now();
+    const key = `${userId}:${action}`;
+    const existing = (rateBuckets.get(key) || []).filter(
+      (ts) => now - ts < options.windowMs,
+    );
+
+    if (existing.length >= options.maxAttempts) {
+      const oldest = existing[0] || now;
+      const retryAfter = Math.max(
+        1,
+        Math.ceil((options.windowMs - (now - oldest)) / 1000),
+      );
+      rateBuckets.set(key, existing);
+      return { allowed: false, retryAfter };
+    }
+
+    existing.push(now);
+    rateBuckets.set(key, existing);
+    return { allowed: true, retryAfter: 0 };
+  }
+
+  static resetRateLimitsForTests() {
+    rateBuckets.clear();
   }
 
   static async logSecurityViolation(payload: {
@@ -41,10 +68,10 @@ export class SecurityService {
 
   static async getRecentFailures(
     userId: string,
-    type: string,
-    windowMs?: number,
+    _type: string,
+    windowMs: number = 24 * 60 * 60 * 1000,
   ) {
-    return 0;
+    return Database.getFailedVerificationCount(userId, windowMs);
   }
 
   static async updateVerificationStatus(
@@ -59,7 +86,18 @@ export class SecurityService {
     return true;
   }
 
-  static async checkPermission(userId: string, permission: string) {
-    return true;
+  static async checkPermission(userId: string, permission: string): Promise<boolean> {
+    // Raw biometric template export is strictly forbidden for all users
+    if (permission === "face_template:read") {
+      return false;
+    }
+    const user = Database.getUsers().find((u) => u.id === userId);
+    if (!user || user.isSuspended) return false;
+    if (ADMIN_PERMISSIONS.has(permission)) {
+      return ["Super Administrator", "Administrator", "Election Officer"].includes(
+        user.role,
+      );
+    }
+    return false;
   }
 }

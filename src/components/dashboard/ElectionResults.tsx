@@ -40,6 +40,7 @@ import {
   Area,
 } from "recharts";
 import { Election, Candidate } from "../../types";
+import { fetchWithCache } from "../../utils/apiCache";
 
 interface ElectionTally {
   candidate: Candidate;
@@ -97,17 +98,19 @@ export default function ElectionResults({
   const [electionPage, setElectionPage] = useState(1);
   const electionsPerPage = 3;
 
-  // Load results from backend
-  const fetchResults = async () => {
+  // Load results from backend with shared caching & cancellation
+  const fetchResults = async (forceRefresh = false, signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/results/published-details");
-      if (!res.ok)
-        throw new Error("Failed to load official published results.");
-      const data = await res.json();
+      const data = await fetchWithCache<{ results?: PublishedResultDetail[] }>(
+        "/api/results/published-details",
+        { signal },
+        { ttlMs: 30_000, forceRefresh },
+      );
+      if (signal?.aborted) return;
 
-      const loadedResults = data.results || [];
+      const loadedResults = data?.results || [];
       setResults(loadedResults);
       if (loadedResults.length > 0) {
         let matchingResult = null;
@@ -126,14 +129,21 @@ export default function ElectionResults({
         setSelectedResult(null);
       }
     } catch (err: any) {
+      if (err?.name === "AbortError" || signal?.aborted) return;
       setError(err.message || "An unexpected network error occurred.");
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    fetchResults();
+    const controller = new AbortController();
+    void fetchResults(false, controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, []);
 
   // Filter & Sort Elections list
@@ -328,7 +338,7 @@ export default function ElectionResults({
             {/* Quick action triggers */}
             <div className="flex items-center gap-2.5">
               <button
-                onClick={fetchResults}
+                onClick={() => void fetchResults(true)}
                 className={`py-2 px-4 text-xs font-mono font-bold flex items-center gap-1.5 rounded-xl border cursor-pointer hover:scale-[1.02] transition-transform ${isLight ? "bg-white hover:bg-slate-50 border-slate-200" : "bg-slate-800 border-slate-700 hover:bg-slate-750"}`}
                 title="Refresh Live DB Results"
               >
@@ -491,7 +501,7 @@ export default function ElectionResults({
           >
             <p className="font-extrabold max-w-md text-sm">{error}</p>
             <button
-              onClick={fetchResults}
+              onClick={() => void fetchResults(true)}
               className="mt-2 text-xs font-mono font-bold uppercase tracking-wider bg-red-700 hover:bg-red-800 text-white px-5 py-2.5 rounded-xl cursor-pointer"
             >
               Retry Connection

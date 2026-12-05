@@ -16,13 +16,19 @@ import { motion, AnimatePresence } from "motion/react";
 import type * as tf from "@tensorflow/tfjs-core";
 import type * as faceLandmarksDetection from "@tensorflow-models/face-landmarks-detection";
 import {
-  loadTensorflowFaceModules,
+  createFaceDetector,
   generateFaceEmbedding,
 } from "../../services/tensorflow";
 import {
   buildFallbackFaceBox,
   resolveCaptureDimensions,
 } from "./biometricScanner.utils";
+import {
+  computeExposureMetrics,
+  computeLaplacianBlurVariance,
+  FaceBoxTracker,
+  ReusableQualityCanvas,
+} from "../../services/faceQuality";
 
 // ==================== Type Definitions ====================
 interface FaceLandmarkPosition {
@@ -141,78 +147,35 @@ const getKeypoint = (
 const estimateFrameQuality = (
   video: HTMLVideoElement,
   box: { xMin: number; yMin: number; width: number; height: number },
-): number => {
-  const canvas = document.createElement("canvas");
-  canvas.width = 48;
-  canvas.height = 48;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return 0;
+  reusableCanvas?: ReusableQualityCanvas,
+): { quality: number; blurVariance: number; brightnessMean: number } => {
+  const helper = reusableCanvas || new ReusableQualityCanvas(128);
+  const pixels = helper.extractFaceCropPixels(video, box);
+  if (!reusableCanvas) helper.dispose();
+  if (!pixels) return { quality: 0, blurVariance: 0, brightnessMean: 0 };
 
-  const sx = Math.max(0, box.xMin);
-  const sy = Math.max(0, box.yMin);
-  const sw = Math.min(video.videoWidth - sx, box.width);
-  const sh = Math.min(video.videoHeight - sy, box.height);
-
-  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, 48, 48);
-  const imageData = ctx.getImageData(0, 0, 48, 48).data;
-
-  let brightness = 0;
-  let variance = 0;
-  const pixelCount = imageData.length / 4;
-
-  for (let i = 0; i < imageData.length; i += 4) {
-    const gray = (imageData[i] + imageData[i + 1] + imageData[i + 2]) / 3;
-    brightness += gray;
-    variance += gray * gray;
-  }
-
-  const avgBrightness = brightness / pixelCount;
-  const avgVariance = variance / pixelCount - avgBrightness * avgBrightness;
-  const normalized = Math.min(
-    100,
-    Math.max(0, (avgBrightness / 255) * 45 + (avgVariance / 6500) * 55),
+  const blurVariance = computeLaplacianBlurVariance(
+    pixels.rgba,
+    pixels.width,
+    pixels.height,
   );
-  return Math.round(normalized);
-};
-
-const encryptFaceTemplate = async (
-  template: number[],
-): Promise<string | undefined> => {
-  try {
-    const encoder = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw",
-      encoder.encode("votex-face-guard-2026"),
-      "PBKDF2",
-      false,
-      ["deriveKey"],
-    );
-    const key = await crypto.subtle.deriveKey(
-      {
-        name: "PBKDF2",
-        salt: encoder.encode("votex-salt"),
-        iterations: 200000,
-        hash: "SHA-256",
-      },
-      keyMaterial,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt"],
-    );
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const cipher = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv },
-      key,
-      encoder.encode(JSON.stringify(template)),
-    );
-    const encodedIv = btoa(String.fromCharCode(...Array.from(iv)));
-    const cipherBytes = new Uint8Array(cipher as ArrayBuffer);
-    const encodedCipher = btoa(String.fromCharCode(...Array.from(cipherBytes)));
-    return `v1:${encodedIv}:${encodedCipher}`;
-  } catch (error) {
-    console.warn("Unable to encrypt face template", error);
-    return undefined;
-  }
+  const exposure = computeExposureMetrics(
+    pixels.rgba,
+    pixels.width,
+    pixels.height,
+  );
+  const blurNorm = Math.min(1, blurVariance / 140);
+  const expOk =
+    exposure.brightnessMean >= 45 &&
+    exposure.brightnessMean <= 215 &&
+    exposure.highlightClipRatio <= 0.12
+      ? 1
+      : 0.3;
+  return {
+    quality: Math.round((blurNorm * 0.65 + expOk * 0.35) * 100),
+    blurVariance,
+    brightnessMean: exposure.brightnessMean,
+  };
 };
 
 // ==================== Main Component ====================
@@ -318,18 +281,14 @@ export default function BiometricScanner({
   const headMovementFramesRef = useRef(0);
   const lastBlinkTimeRef = useRef(Date.now());
   const isProcessingRef = useRef(false);
+  const detectorRef = useRef<faceLandmarksDetection.FaceLandmarksDetector | null>(null);
+  const inFlightDetectRef = useRef(false);
+  const lastDetectTsRef = useRef(0);
+  const trackerRef = useRef(new FaceBoxTracker());
+  const qualityCanvasRef = useRef(new ReusableQualityCanvas(128));
 
   // ==================== Cleanup ====================
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => {
-      isMountedRef.current = false;
-      cleanupResources();
-    };
-  }, []);
-
   const cleanupResources = useCallback(() => {
-    // Stop all tracks in the stream
     if (streamRef.current) {
       streamRef.current
         .getTracks()
@@ -338,23 +297,46 @@ export default function BiometricScanner({
     }
     setStream(null);
 
-    // Cancel animation frame
     if (animationFrameRef.current) {
       cancelAnimationFrame(animationFrameRef.current);
       animationFrameRef.current = 0;
     }
 
-    // Clear countdown timer
     if (countdownTimerRef.current) {
       clearInterval(countdownTimerRef.current);
       countdownTimerRef.current = null;
     }
 
-    // Dispose TensorFlow resources
-    if (detector) {
-      detector.dispose();
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
-  }, [detector]);
+
+    inFlightDetectRef.current = false;
+    trackerRef.current.reset();
+    qualityCanvasRef.current.dispose();
+
+    // Detach local reference while keeping the shared cached FaceDetector warm
+    // across biometric screen navigations (disposed explicitly on session logout)
+    detectorRef.current = null;
+    setDetector(null);
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const handleVisibility = () => {
+      if (document.hidden && streamRef.current) {
+        cleanupResources();
+        setCameraActive(false);
+        setScanStep("idle");
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      isMountedRef.current = false;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      cleanupResources();
+    };
+  }, [cleanupResources]);
 
   // ==================== Camera Management ====================
   const startCamera = useCallback(async () => {
@@ -406,18 +388,18 @@ export default function BiometricScanner({
       if (!isMountedRef.current) return;
       console.warn("Unable to capture native video feed:", err);
       setHasCamera(false);
-      setCameraActive(true);
-      setIsSimulated(true);
-      setScanStep("aligning");
+      setCameraActive(false);
+      setIsSimulated(false);
+      setScanStep("idle");
       setCountdown(null);
       setFaceCount(0);
       setValidationResults({});
       setGuidanceMessage(
-        "Camera access is blocked. Allow camera permission or retry capture.",
+        "Camera access is unavailable or blocked. Allow camera permission and retry.",
       );
       setBiometricsLog([
         "Hardware camera blocked or unavailable.",
-        "BOOTING HIGH-FIDELITY BIOMETRIC HOLO-SIMULATION FRAMEWORK...",
+        "Please enable browser camera permissions and click Mount Secure Camera to retry.",
       ]);
     }
   }, [cleanupResources]);
@@ -454,28 +436,26 @@ export default function BiometricScanner({
       return;
 
     let isActive = true;
+    const abortController = new AbortController();
 
     const loadDetector = async () => {
       try {
-        const { tf, faceLandmarksDetection } =
-          await loadTensorflowFaceModules();
-        if (tf.getBackend() !== "webgl") {
-          await tf.setBackend("webgl");
-        }
-        await tf.ready();
-        const model = await faceLandmarksDetection.createDetector(
-          faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
-          DETECTION_CONFIG,
-        );
+        const model = await createFaceDetector(DETECTION_CONFIG, {
+          signal: abortController.signal,
+        });
 
-        if (isActive && isMountedRef.current) {
+        if (isActive && isMountedRef.current && !abortController.signal.aborted) {
+          detectorRef.current = model as any;
           setDetector(model as any);
           setBiometricsLog((prev) => [
             ...prev,
             "✔ Face landmark model loaded.",
           ]);
         }
-      } catch (error) {
+      } catch (error: any) {
+        if (error?.name === "AbortError" || abortController.signal.aborted) {
+          return;
+        }
         if (isActive && isMountedRef.current) {
           console.warn("Failed to load face landmark model", error);
           setBiometricsLog((prev: string[]) => [
@@ -486,10 +466,11 @@ export default function BiometricScanner({
       }
     };
 
-    loadDetector();
+    void loadDetector();
 
     return () => {
       isActive = false;
+      abortController.abort();
     };
   }, [cameraActive, isSimulated, stream, scannerMode]);
 
@@ -829,22 +810,6 @@ export default function BiometricScanner({
       );
       const finalCroppedImage = croppedImage || originalImage;
 
-      const faceTemplate = [
-        qualityScore / 100,
-        livenessScore / 100,
-        confidenceScore,
-        validationResults.centered ? 1 : 0,
-        validationResults.eyesOpen ? 1 : 0,
-        validationResults.bothEars ? 1 : 0,
-        validationResults.noseDetected ? 1 : 0,
-        validationResults.mouthDetected ? 1 : 0,
-        validationResults.headRotationAcceptable ? 1 : 0,
-        box.width / Math.max(videoWidth, 1),
-        box.height / Math.max(videoHeight, 1),
-      ];
-
-      const encryptedFaceData = await encryptFaceTemplate(faceTemplate);
-
       const result: FaceCaptureResult = {
         originalImage,
         croppedImage: finalCroppedImage,
@@ -865,7 +830,6 @@ export default function BiometricScanner({
         poseStatus,
         occlusionStatus,
         backgroundPlane,
-        encryptedFaceData,
         timestamp: new Date().toISOString(),
       };
 
@@ -918,11 +882,15 @@ export default function BiometricScanner({
         });
       }
 
-      if (predictions.length > 1) {
+      if (predictions.length !== 1) {
+        setScanStep("aligning");
         setBiometricsLog((prev) => [
           ...prev,
-          "Multiple faces detected; using the primary face region for capture.",
+          predictions.length > 1
+            ? "✖ Capture aborted: multiple faces detected. Only one person may be in frame."
+            : "✖ Capture aborted: no clear single face detected. Realign and retry.",
         ]);
+        return;
       }
 
       const result = await captureFaceData(predictions);
@@ -950,15 +918,13 @@ export default function BiometricScanner({
           console.warn("Could not generate 128-d descriptor:", embErr);
         }
 
-        if (faceEmbedding.length === 0) {
-          faceEmbedding = [
-            result.qualityScore / 100,
-            result.livenessScore / 100,
-            result.confidenceScore,
-            result.validation.centered ? 1 : 0,
-            result.validation.eyesOpen ? 1 : 0,
-            result.validation.bothEars ? 1 : 0,
-          ];
+        if (faceEmbedding.length !== 128) {
+          setScanStep("aligning");
+          setBiometricsLog((prev) => [
+            ...prev,
+            "✖ Could not extract a valid 128-dimensional facial descriptor. Please improve lighting and retry.",
+          ]);
+          return;
         }
 
         onCapture(result.croppedImage || result.originalImage, faceEmbedding, result);
@@ -999,6 +965,14 @@ export default function BiometricScanner({
         animationFrameRef.current = requestAnimationFrame(runDetection);
         return;
       }
+
+      const nowTs = performance.now();
+      if (inFlightDetectRef.current || nowTs - lastDetectTsRef.current < 120) {
+        animationFrameRef.current = requestAnimationFrame(runDetection);
+        return;
+      }
+      inFlightDetectRef.current = true;
+      lastDetectTsRef.current = nowTs;
 
       try {
         const predictions = detector
@@ -1159,32 +1133,27 @@ export default function BiometricScanner({
             setLivenessPrompt("Move your head slightly left or right.");
           }
 
-          // Quality scoring
-          const frameQuality = estimateFrameQuality(video, box);
-          const spoofScore = Math.min(
-            100,
-            Math.round(
-              (frameQuality / 100) * 35 +
-                (blinkFramesRef.current > 0 ? 25 : 0) +
-                (headMovementFramesRef.current > 0 ? 25 : 0) +
-                (stableFramesRef.current >= 3 ? 15 : 0),
-            ),
+          // Quality scoring (2D Laplacian blur + exposure metrics via reusable canvas)
+          const qualityMetrics = estimateFrameQuality(
+            video,
+            box,
+            qualityCanvasRef.current,
           );
+          const frameQuality = qualityMetrics.quality;
+          setLighting(
+            qualityMetrics.brightnessMean < 45
+              ? "Too Dark"
+              : qualityMetrics.brightnessMean > 215
+                ? "Too Bright"
+                : "Optimal",
+          );
+          setQuality(qualityMetrics.blurVariance < 65 ? "Blurry" : "Optimal");
 
           setQualityMeter(frameQuality);
-          setAntiSpoofScore(spoofScore);
+          setAntiSpoofScore(0);
 
           computeValidationState(predictions);
-
-          const liveness = Math.min(
-            100,
-            Math.round(
-              stableFramesRef.current * 20 +
-                blinkFramesRef.current * 15 +
-                qualityScore / 10,
-            ),
-          );
-          setLivenessScore(liveness);
+          setLivenessScore(0);
 
           // Background and pose assessment
           setBackgroundClarity(
@@ -1209,32 +1178,34 @@ export default function BiometricScanner({
               : "Cluttered",
           );
         } else {
-          const fallbackBox = buildFallbackFaceBox(video);
-          setFaceCount(1);
-          setBoundingBox({
-            x: fallbackBox.xMin,
-            y: fallbackBox.yMin,
-            width: fallbackBox.width,
-            height: fallbackBox.height,
-          });
-          setLeftEye(true);
-          setRightEye(true);
-          setNose(true);
-          setMouth(true);
-          setLeftEar(true);
-          setRightEar(true);
-          setFaceOrientation("Straight");
-          setLighting("Optimal");
-          setQuality("Optimal");
-          setFacePlane("Centered");
-          setFaceDistance("good");
-          setQualityScore(98);
-          setLivenessScore(95);
-          setConfidenceScore(0.98);
-          setGuidanceMessage("Face aligned cleanly. Ready for biometric capture.");
+          // Fail closed when 0 or >1 faces are present — never fabricate a valid capture
+          const currentCount = Array.isArray(predictions) ? predictions.length : 0;
+          setFaceCount(currentCount);
+          setBoundingBox(null);
+          setLeftEye(false);
+          setRightEye(false);
+          setNose(false);
+          setMouth(false);
+          setLeftEar(false);
+          setRightEar(false);
+          setFaceOrientation("Not Centered");
+          setLighting("Too Dark");
+          setQuality("Blurry");
+          setFacePlane("Unknown");
+          setFaceDistance("too_far");
+          setQualityScore(0);
+          setLivenessScore(0);
+          setConfidenceScore(0);
+          setGuidanceMessage(
+            currentCount > 1
+              ? "Multiple faces detected. Ensure only one person is visible."
+              : "No face detected. Position your face clearly in front of the camera.",
+          );
         }
       } catch (error) {
         console.warn("Face detection error", error);
+      } finally {
+        inFlightDetectRef.current = false;
       }
 
       animationFrameRef.current = requestAnimationFrame(runDetection);
@@ -1256,8 +1227,6 @@ export default function BiometricScanner({
     scannerMode,
     detector,
     computeValidationState,
-    qualityScore,
-    validationResults,
   ]);
 
   // ==================== Countdown Logic ====================
@@ -1528,104 +1497,26 @@ export default function BiometricScanner({
           ctx.lineTo(fx + fw - bracketLength, fy + fh + 10);
           ctx.stroke();
 
-          // Render facial landmarks
-          if (faceCount > 0) {
-            jitterPhase += 0.08;
-            const jitterX = Math.sin(jitterPhase) * 2;
-            const jitterY = Math.cos(jitterPhase * 0.8) * 2;
-
-            let faceOffsetX = 0;
-            if (faceOrientation === "Turned Left") faceOffsetX = -60;
-            if (faceOrientation === "Turned Right") faceOffsetX = 60;
-            if (faceOrientation === "Not Centered") faceOffsetX = -130;
-
-            const cx = width / 2 + faceOffsetX + jitterX;
-            const cy = height / 2 - 10 + jitterY;
-
-            const nodes = [
-              {
-                label: "L. EYE",
-                present: leftEye,
-                x: cx - 45,
-                y: cy - 35,
-                isClosed: eyesClosed,
-              },
-              {
-                label: "R. EYE",
-                present: rightEye,
-                x: cx + 45,
-                y: cy - 35,
-                isClosed: eyesClosed,
-              },
-              { label: "L. EAR", present: leftEar, x: cx - 95, y: cy - 10 },
-              { label: "R. EAR", present: rightEar, x: cx + 95, y: cy - 10 },
-              { label: "NOSE", present: nose, x: cx, y: cy + 5 },
-              { label: "MOUTH", present: mouth, x: cx, y: cy + 55 },
-            ];
-
-            nodes.forEach((node) => {
-              if (node.present) {
-                ctx.fillStyle = faceColor;
-                ctx.strokeStyle = faceColor;
-                ctx.lineWidth = 1.5;
-
-                if (node.isClosed) {
-                  ctx.beginPath();
-                  ctx.moveTo(node.x - 8, node.y);
-                  ctx.lineTo(node.x + 8, node.y);
-                  ctx.strokeStyle = "#ef4444";
-                  ctx.stroke();
-                } else {
-                  ctx.beginPath();
-                  ctx.arc(node.x, node.y, 5, 0, Math.PI * 2);
-                  ctx.fill();
-                  ctx.beginPath();
-                  ctx.arc(node.x, node.y, 10, 0, Math.PI * 2);
-                  ctx.strokeStyle = "rgba(16, 185, 129, 0.4)";
-                  ctx.stroke();
-                }
-
-                ctx.fillStyle = "#10b981";
-                ctx.font = "bold 8px monospace";
-                ctx.fillText(
-                  `${node.label}: [${Math.round(node.x)}, ${Math.round(node.y)}]`,
-                  node.x + 8,
-                  node.y - 8,
-                );
-
-                ctx.strokeStyle = "rgba(59, 130, 246, 0.2)";
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(cx, cy + 5);
-                ctx.lineTo(node.x, node.y);
-                ctx.stroke();
-              } else {
-                ctx.strokeStyle = "#ef4444";
-                ctx.lineWidth = 2;
-                ctx.beginPath();
-                ctx.moveTo(node.x - 6, node.y - 6);
-                ctx.lineTo(node.x + 6, node.y + 6);
-                ctx.moveTo(node.x + 6, node.y - 6);
-                ctx.lineTo(node.x - 6, node.y + 6);
-                ctx.stroke();
-                ctx.fillStyle = "#ef4444";
-                ctx.font = "bold 8px monospace";
-                ctx.fillText(`${node.label} [FAIL]`, node.x + 8, node.y - 8);
-              }
-            });
-
-            if (faceCount > 1) {
-              ctx.strokeStyle = "#f59e0b";
-              ctx.lineWidth = 2;
-              ctx.strokeRect(cx - 240, cy - 80, 160, 200);
-              ctx.fillStyle = "#f59e0b";
-              ctx.font = "bold 10px sans-serif";
-              ctx.fillText(
-                "ATTENTION: SECONDARY TARGET DETECTED",
-                cx - 240,
-                cy - 90,
-              );
-            }
+          // Render actual tracked face bounding box (no fake hardcoded jittering coordinates)
+          if (faceCount === 1 && boundingBox && video && video.videoWidth > 0 && video.videoHeight > 0) {
+            const scaleX = width / video.videoWidth;
+            const scaleY = height / video.videoHeight;
+            ctx.strokeStyle = faceColor;
+            ctx.lineWidth = 2;
+            ctx.strokeRect(
+              boundingBox.x * scaleX,
+              boundingBox.y * scaleY,
+              boundingBox.width * scaleX,
+              boundingBox.height * scaleY,
+            );
+          } else if (faceCount > 1) {
+            ctx.fillStyle = "#f59e0b";
+            ctx.font = "bold 12px sans-serif";
+            ctx.fillText(
+              "MULTIPLE FACES DETECTED — SINGLE PERSON ONLY",
+              24,
+              height - 24,
+            );
           }
         }
       }
@@ -1888,13 +1779,13 @@ export default function BiometricScanner({
                   className={`flex items-center gap-1.5 ${leftEar ? "text-emerald-400" : "text-slate-500"}`}
                 >
                   {leftEar ? "✔" : "✖"} Left Ear{" "}
-                  {leftEar ? "Obscured" : "Missing"}
+                  {leftEar ? "Detected" : "Missing"}
                 </span>
                 <span
                   className={`flex items-center gap-1.5 ${rightEar ? "text-emerald-400" : "text-slate-500"}`}
                 >
                   {rightEar ? "✔" : "✖"} Right Ear{" "}
-                  {rightEar ? "Obscured" : "Missing"}
+                  {rightEar ? "Detected" : "Missing"}
                 </span>
                 <span
                   className={`flex items-center gap-1.5 ${nose ? "text-emerald-400" : "text-slate-500"}`}
@@ -1951,8 +1842,9 @@ export default function BiometricScanner({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={!isValidReady || faceCount !== 1}
                   onClick={handleAutoTriggerCapture}
-                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold uppercase text-xs tracking-wider rounded-xl cursor-pointer transition-colors border border-emerald-500/30"
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-extrabold uppercase text-xs tracking-wider rounded-xl cursor-pointer transition-colors border border-emerald-500/30"
                 >
                   Capture Face Now
                 </button>

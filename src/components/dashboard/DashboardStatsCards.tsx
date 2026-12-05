@@ -6,6 +6,7 @@ import {
   Activity,
   TrendingUp,
 } from "lucide-react";
+import { fetchWithCache } from "../../utils/apiCache";
 
 interface StatsData {
   registeredVoters: number;
@@ -24,45 +25,46 @@ export default function DashboardStatsCards({
   user?: any;
 }) {
   const [stats, setStats] = useState<StatsData>({
-    registeredVoters: 124850,
-    verifiedVoters: 118920,
-    activeElections: 1,
-    totalCandidates: 14,
-    totalVotesCast: 84320,
-    turnoutPercentage: 67.5,
+    registeredVoters: 0,
+    verifiedVoters: 0,
+    activeElections: 0,
+    totalCandidates: 0,
+    totalVotesCast: 0,
+    turnoutPercentage: 0,
   });
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     const fetchPublicStats = async () => {
       try {
-        const response = await fetch("/api/public/stats");
-        if (response.ok) {
-          const data = await response.json();
-          if (active && data) {
-            setStats({
-              registeredVoters: data.totalUsers || data.registeredVoters || 124850,
-              verifiedVoters: data.verifiedUsers || data.verifiedVoters || 118920,
-              activeElections: data.activeElections || 1,
-              totalCandidates: data.totalCandidates || 14,
-              totalVotesCast: data.totalVotesCast || data.totalVotes || 84320,
-              turnoutPercentage: data.turnoutPercentage || 67.5,
-            });
-          }
+        const data = await fetchWithCache<any>(
+          "/api/public/stats",
+          { signal: controller.signal },
+          30_000,
+        );
+        if (!controller.signal.aborted && data) {
+          setStats({
+            registeredVoters: Number(data.totalUsers ?? data.registeredVoters ?? 0),
+            verifiedVoters: Number(data.verifiedUsers ?? data.verifiedVoters ?? 0),
+            activeElections: Number(data.activeElections ?? data.electionsConducted ?? 0),
+            totalCandidates: Number(data.totalCandidates ?? data.candidates ?? 0),
+            totalVotesCast: Number(data.totalVotesCast ?? data.totalVotes ?? data.votesCast ?? 0),
+            turnoutPercentage: Math.min(100, Math.max(0, Number(data.turnoutPercentage ?? 0))),
+          });
         }
       } catch {
-        // Fallback to default stats
+        // Leave zeroed stats on transient error without injecting fake numbers
       } finally {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
-    fetchPublicStats();
+    void fetchPublicStats();
     return () => {
-      active = false;
+      controller.abort();
     };
-  }, [token]);
+  }, []);
 
   const statItems = [
     {

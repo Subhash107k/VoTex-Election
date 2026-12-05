@@ -26,6 +26,8 @@ import {
   Moon,
 } from "lucide-react";
 import type { ThemeMode } from "../../types/auth";
+import { clearApiCacheState } from "../../utils/apiCache";
+import { runBiometricCleanup } from "../../utils/biometricCleanup";
 
 interface SessionManagerProps {
   token: string | null;
@@ -91,6 +93,10 @@ export default function SessionManager({
     [],
   );
   const isLoggingOutRef = useRef(false);
+  const onLogoutRef = useRef(onLogout);
+  useEffect(() => {
+    onLogoutRef.current = onLogout;
+  }, [onLogout]);
 
   // Time configurations
   const INACTIVITY_LIMIT = 20 * 60 * 1000; // 20 minutes
@@ -109,22 +115,26 @@ export default function SessionManager({
     }
   }, [token]);
 
-  // Detect biometric capability
+  // Detect biometric capability only for authenticated sessions (deferred off initial paint)
   useEffect(() => {
-    const checkBiometricSupport = async () => {
+    if (!token) return;
+    let active = true;
+    const timer = setTimeout(async () => {
       try {
-        // Check for WebAuthn support
         if (window.PublicKeyCredential) {
           const available =
             await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
-          setBiometricLockEnabled(available);
+          if (active) setBiometricLockEnabled(available);
         }
-      } catch (err) {
-        console.log("Biometric not available");
+      } catch {
+        // Biometric capability unavailable
       }
+    }, 500);
+    return () => {
+      active = false;
+      clearTimeout(timer);
     };
-    checkBiometricSupport();
-  }, []);
+  }, [token]);
 
   // Track mouse patterns for behavioral analytics
   useEffect(() => {
@@ -223,10 +233,12 @@ export default function SessionManager({
         "votex_token",
         "votex_refresh_token",
         "votex_user_data",
+        "votex_voter_receipts",
         "votex_biometric_key",
         "votex_encryption_key",
         "votex_session_data",
         "votex_local_nonce",
+        "votex_dev_user",
       ];
 
       keysToRemove.forEach((key) => {
@@ -269,15 +281,18 @@ export default function SessionManager({
         dbDelete.onsuccess = () => console.log("Biometric database cleared");
       } catch (e) {}
 
-      // Cookie cleanup with security attributes
+      // Cookie cleanup with environment-appropriate security attributes
       try {
+        const isHttps = window.location.protocol === "https:";
         const cookies = document.cookie.split(";");
         for (let i = 0; i < cookies.length; i++) {
           const cookie = cookies[i];
           const eqPos = cookie.indexOf("=");
           const name =
             eqPos > -1 ? cookie.substring(0, eqPos).trim() : cookie.trim();
-          document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;secure;samesite=strict`;
+          if (name) {
+            document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/;samesite=strict${isHttps ? ";secure" : ""}`;
+          }
         }
       } catch (e) {}
 
@@ -289,74 +304,63 @@ export default function SessionManager({
       if (securityCheckIntervalRef.current)
         clearInterval(securityCheckIntervalRef.current);
 
-      // Clear sensitive data from memory
+      // Clear sensitive data, cached API responses, and any loaded WebGL biometric resources
       mouseMovementsRef.current = [];
+      clearApiCacheState();
+      void runBiometricCleanup();
 
-      onLogout(reason);
+      onLogoutRef.current(reason);
 
       // Force reload after cleanup
       setTimeout(() => {
         window.location.reload();
       }, 200);
     },
-    [token, onLogout],
+    [token],
   );
 
-  // Enhanced activity tracking with behavioral analysis
-  const resetInactivityTimer = useCallback(() => {
-    if (!token) return;
+  const showWarningRef = useRef(showWarning);
+  useEffect(() => {
+    showWarningRef.current = showWarning;
+  }, [showWarning]);
 
-    const now = Date.now();
-    lastActivityRef.current = now;
-    setLastActivity(now);
+  const lastActivityThrottleRef = useRef(0);
 
-    // Log activity for audit
-    const activity: SessionActivity = {
-      id: crypto.randomUUID(),
-      type: "navigation",
-      timestamp: now,
-      details: "User activity detected",
-    };
-    setSessionActivities((prev) => [...prev.slice(-50), activity]);
+  // Throttled activity tracking (avoids 120Hz mousemove render storms and self-cancelling timers)
+  const resetInactivityTimer = useCallback(
+    (forceReset: boolean = false) => {
+      if (!token) return;
 
-    // Behavioral anomaly detection (bot detection with false-positive prevention)
-    const recentMovements = mouseMovementsRef.current.filter(
-      (m) => m.time > now - 5000,
-    );
-
-    if (recentMovements.length >= 15) {
-      const timeDeltas = recentMovements.slice(1).map((m, i) => m.time - recentMovements[i].time);
-      const isZeroJitterBot = timeDeltas.length >= 10 && timeDeltas.every((dt) => dt === timeDeltas[0] && dt < 10);
-      const timeSinceLastWarning = now - lastBehaviorWarningRef.current;
-      const warningCooldown = 30 * 1000; // 30 seconds
-
-      if (isZeroJitterBot && timeSinceLastWarning > warningCooldown) {
-        if (process.env.NODE_ENV !== "production") {
-          console.log("[SECURITY DEBUG] reason: Bot-like zero-jitter mouse movement detected");
-        }
-        lastBehaviorWarningRef.current = now;
+      const now = Date.now();
+      if (!forceReset && now - lastActivityThrottleRef.current < 1000) {
+        return;
       }
-    }
+      lastActivityThrottleRef.current = now;
+      lastActivityRef.current = now;
 
-    // Clear existing timers
-    if (warnTimerRef.current) clearTimeout(warnTimerRef.current);
-    if (logoutTimerRef.current) clearTimeout(logoutTimerRef.current);
-    if (warningCountdownIntervalRef.current)
-      clearInterval(warningCountdownIntervalRef.current);
+      // Clear existing timers
+      if (warnTimerRef.current) clearTimeout(warnTimerRef.current);
+      if (logoutTimerRef.current) clearTimeout(logoutTimerRef.current);
+      if (warningCountdownIntervalRef.current)
+        clearInterval(warningCountdownIntervalRef.current);
 
-    setShowWarning(false);
-    setCountdown(60);
+      if (showWarningRef.current) {
+        setShowWarning(false);
+      }
+      setCountdown(60);
 
-    // Set new timers
-    warnTimerRef.current = setTimeout(() => {
-      setShowWarning(true);
-      startWarningCountdown();
-    }, WARNING_THRESHOLD);
+      // Set new timers
+      warnTimerRef.current = setTimeout(() => {
+        setShowWarning(true);
+        startWarningCountdown();
+      }, WARNING_THRESHOLD);
 
-    logoutTimerRef.current = setTimeout(() => {
-      forceSecureLogout("Session expired due to inactivity.");
-    }, INACTIVITY_LIMIT);
-  }, [token, forceSecureLogout]);
+      logoutTimerRef.current = setTimeout(() => {
+        forceSecureLogout("Session expired due to inactivity.");
+      }, INACTIVITY_LIMIT);
+    },
+    [token, forceSecureLogout],
+  );
 
   const startWarningCountdown = () => {
     let timeLeft = 60;
@@ -379,25 +383,8 @@ export default function SessionManager({
   // Session extension with verification
   const handleStayLoggedIn = async () => {
     try {
-      // Add security verification before extending
-      const verifyPromise = new Promise((resolve) => {
-        // Simple verification - could be replaced with biometric prompt
-        setTimeout(() => resolve(true), 500);
-      });
-
-      await verifyPromise;
       await onExtendSession();
-
-      // Log successful extension
-      const activity: SessionActivity = {
-        id: crypto.randomUUID(),
-        type: "verification",
-        timestamp: Date.now(),
-        details: "Session extended successfully",
-      };
-      setSessionActivities((prev) => [...prev.slice(-50), activity]);
-
-      resetInactivityTimer();
+      resetInactivityTimer(true);
     } catch (err) {
       console.error("Failed to extend session:", err);
       setFailedAttempts((prev) => {
@@ -439,12 +426,11 @@ export default function SessionManager({
       if (securityCheckIntervalRef.current)
         clearInterval(securityCheckIntervalRef.current);
     };
-  }, [token, forceSecureLogout, sessionActivities, calculateSecurityScore]);
+  }, [token, forceSecureLogout, calculateSecurityScore]);
 
-  // Main setup effect
+  // Main setup effect (NOTE: showWarning intentionally omitted from deps to prevent self-resetting timeout!)
   useEffect(() => {
     if (!token) {
-      // Cleanup all timers and intervals
       if (warnTimerRef.current) clearTimeout(warnTimerRef.current);
       if (logoutTimerRef.current) clearTimeout(logoutTimerRef.current);
       if (warningCountdownIntervalRef.current)
@@ -454,18 +440,6 @@ export default function SessionManager({
       return;
     }
 
-    // Log session start
-    const loginActivity: SessionActivity = {
-      id: crypto.randomUUID(),
-      type: "login",
-      timestamp: Date.now(),
-      details: "Secure session established",
-      ip: "192.168.1.1",
-      location: "Local Network",
-    };
-    setSessionActivities([loginActivity]);
-
-    // Set up activity listeners
     const activityEvents = [
       "mousemove",
       "keydown",
@@ -476,11 +450,9 @@ export default function SessionManager({
     ];
 
     const handleUserActivity = (event: Event) => {
-      if (showWarning) return;
-
-      // Additional security: validate event source
+      if (showWarningRef.current) return;
       if (event.isTrusted) {
-        resetInactivityTimer();
+        resetInactivityTimer(false);
       }
     };
 
@@ -488,52 +460,54 @@ export default function SessionManager({
       window.addEventListener(event, handleUserActivity, { passive: true });
     });
 
-    // Initialize activity timer
-    resetInactivityTimer();
+    resetInactivityTimer(true);
 
-    // Monitor storage events for cross-tab security
     const handleStorageEvent = (e: StorageEvent) => {
       if (e.key === "votex_force_logout_event") {
-        const data = JSON.parse(e.newValue || "{}");
-        onLogout(data.reason || "Session closed on another browser tab.");
+        let data: any = {};
+        try {
+          data = JSON.parse(e.newValue || "{}");
+        } catch {
+          data = {};
+        }
+        onLogoutRef.current(data.reason || "Session closed on another browser tab.");
         setTimeout(() => window.location.reload(), 200);
       }
     };
     window.addEventListener("storage", handleStorageEvent);
 
-    // Broadcast channel for cross-tab sync
     let channel: BroadcastChannel | null = null;
     try {
       channel = new BroadcastChannel("votex_session_sync");
       channel.onmessage = (e) => {
         if (e.data && e.data.type === "LOGOUT") {
-          onLogout(e.data.reason || "Session synchronized logout.");
+          onLogoutRef.current(e.data.reason || "Session synchronized logout.");
           setTimeout(() => window.location.reload(), 200);
         }
       };
-    } catch (err) {
-      console.warn("BroadcastChannel not supported");
+    } catch {
+      // BroadcastChannel not supported
     }
 
-    // Enhanced fetch interceptor with security headers
     const originalFetch = window.fetch;
     let fetchOverridden = false;
 
     const customFetch = async function (...args: any[]) {
       const requestOptions = (args[1] as RequestInit) || {};
-      const headers = new Headers(requestOptions.headers);
+      const existingReqHeaders =
+        args[0] instanceof Request ? args[0].headers : undefined;
+      const headers = new Headers(existingReqHeaders || undefined);
+      if (requestOptions.headers) {
+        new Headers(requestOptions.headers).forEach((v, k) => headers.set(k, v));
+      }
       const requestUrlString =
         args[0] instanceof Request ? args[0].url : String(args[0]);
       const requestUrl = new URL(requestUrlString, window.location.href);
-
       const isSameOrigin = requestUrl.origin === window.location.origin;
 
-      if (isSameOrigin) {
-        // Add security headers only for same-origin requests
-        if (token && !headers.has("X-Security-Token")) {
-          headers.set("X-Session-Active", "true");
-          headers.set("X-Last-Activity", lastActivityRef.current.toString());
-        }
+      if (isSameOrigin && token && !headers.has("X-Security-Token")) {
+        headers.set("X-Session-Active", "true");
+        headers.set("X-Last-Activity", lastActivityRef.current.toString());
       }
 
       const enhancedOptions: RequestInit = {
@@ -544,17 +518,25 @@ export default function SessionManager({
           : {}),
       };
 
+      const isPasswordVerificationPath =
+        requestUrl.pathname === "/api/auth/change-password" ||
+        requestUrl.pathname === "/api/voter/profile" ||
+        requestUrl.pathname.startsWith("/api/admin/team/");
+
       try {
         const response = await originalFetch(args[0], enhancedOptions);
 
         if (
+          isSameOrigin &&
           response.status === 401 &&
+          !isPasswordVerificationPath &&
           !headers.has("X-VoTex-Session-Cleanup")
         ) {
           forceSecureLogout("Authentication token expired.");
         }
 
         if (
+          isSameOrigin &&
           response.status === 403 &&
           !headers.has("X-VoTex-Session-Cleanup")
         ) {
@@ -563,15 +545,14 @@ export default function SessionManager({
             const body = await cloned.json();
             if (
               body?.error?.toLowerCase().includes("expired") ||
-              body?.error?.toLowerCase().includes("invalid")
+              body?.error === "ACCOUNT_SUSPENDED"
             ) {
               forceSecureLogout("Session validation failed.");
             }
           } catch {}
         }
 
-        // Detect potential CSRF
-        if (response.status === 419) {
+        if (isSameOrigin && response.status === 419) {
           forceSecureLogout("CSRF token validation failed.");
         }
 
@@ -582,22 +563,11 @@ export default function SessionManager({
       }
     };
 
-    // Override fetch with fallback
     try {
       window.fetch = customFetch as typeof fetch;
       fetchOverridden = true;
-    } catch (e) {
-      try {
-        Object.defineProperty(window, "fetch", {
-          value: customFetch,
-          configurable: true,
-          writable: true,
-          enumerable: true,
-        });
-        fetchOverridden = true;
-      } catch (err) {
-        console.warn("Could not override fetch:", err);
-      }
+    } catch {
+      // ignore if window.fetch is non-writable
     }
 
     return () => {
@@ -606,17 +576,19 @@ export default function SessionManager({
       });
       window.removeEventListener("storage", handleStorageEvent);
       if (channel) channel.close();
-
-      // Restore original fetch
+      if (warnTimerRef.current) clearTimeout(warnTimerRef.current);
+      if (logoutTimerRef.current) clearTimeout(logoutTimerRef.current);
+      if (warningCountdownIntervalRef.current)
+        clearInterval(warningCountdownIntervalRef.current);
       if (fetchOverridden) {
         try {
           window.fetch = originalFetch;
-        } catch (e) {
-          console.error("Could not restore fetch:", e);
+        } catch {
+          // ignore
         }
       }
     };
-  }, [token, showWarning, onLogout, resetInactivityTimer, forceSecureLogout]);
+  }, [token, resetInactivityTimer, forceSecureLogout]);
 
   // Logout confirmation handler
   useEffect(() => {
@@ -727,7 +699,7 @@ export default function SessionManager({
                 Terminate All Sessions
               </button>
               <button
-                onClick={resetInactivityTimer}
+                onClick={() => resetInactivityTimer(true)}
                 className="w-full px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs transition-colors flex items-center gap-2"
               >
                 <RefreshCw className="w-3.5 h-3.5" />

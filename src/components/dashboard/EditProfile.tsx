@@ -35,13 +35,14 @@ import {
 import type { ThemeMode } from "../../types/auth";
 import { NEPAL_ADDRESS_DATA, COUNTRIES } from "../../data/nepalAddressData";
 import ProfileAvatarUploader from "./ProfileAvatarUploader";
-import ProfileSecuritySettings from "./ProfileSecuritySettings";
-import ProfileNotificationSettings from "./ProfileNotificationSettings";
-import ProfilePrivacySettings from "./ProfilePrivacySettings";
 import UnsavedChangesModal from "../ui/UnsavedChangesModal";
 import ProfileSkeleton from "./ProfileSkeleton";
+import { fetchWithCache } from "../../utils/apiCache";
 
 const BiometricScanner = React.lazy(() => import("./BiometricScanner"));
+const ProfileSecuritySettings = React.lazy(() => import("./ProfileSecuritySettings"));
+const ProfileNotificationSettings = React.lazy(() => import("./ProfileNotificationSettings"));
+const ProfilePrivacySettings = React.lazy(() => import("./ProfilePrivacySettings"));
 
 interface EditProfileProps {
   token: string;
@@ -207,145 +208,155 @@ export default function EditProfile({
     stopLiveCamera();
   };
 
-  // Fetch current latest profile from MongoDB backend on component mount
-  const fetchLatestProfile = useCallback(async () => {
-    if (!token) return;
-    try {
-      setLoading(true);
-      const res = await fetch("/api/profile/me", {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      });
+  // Fetch current latest profile from backend in parallel (eliminates sequential waterfall)
+  const fetchLatestProfile = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!token) return;
+      const isCandidate =
+        user?.role === "Candidate" || user?.role === "candidate";
+      const authHeaders = { Authorization: `Bearer ${token}` };
 
-      if (!res.ok) {
-        throw new Error("Failed to fetch current profile from database.");
-      }
-
-      const data = await res.json();
-      const profile = data?.profile || {};
-
-      // Populate verified fields
-      setVerifiedInfo({
-        fullName: profile.personal?.fullName || profile.fullName || user?.fullName || "",
-        username: profile.username || user?.username || "",
-        email: profile.contactInfo?.email || profile.email || user?.email || "",
-        dob: profile.personal?.dob || profile.dob || user?.dob || "",
-        gender: profile.personal?.gender || profile.gender || user?.gender || "Male",
-        citizenshipNumber: profile.citizenshipNumber || user?.citizenshipNumber || "",
-        nationalID: profile.nidNumber || user?.nationalID || "",
-        voterId: profile.voterIdNumber || "VOT-NEPAL-889102",
-        verificationStatus: user?.isVerified ? "Verified" : "Pending",
-      });
-
-      // Populate editable fields
-      if (profile.fullNameNepali) setFullNameNepali(profile.fullNameNepali);
-      if (profile.maritalStatus) setMaritalStatus(profile.maritalStatus);
-      if (profile.educationStatus || profile.educationLevel)
-        setEducationStatus(profile.educationStatus || profile.educationLevel);
-      if (profile.occupation) setOccupation(profile.occupation);
-      if (profile.bloodGroup) setBloodGroup(profile.bloodGroup);
-      if (profile.nationality) setNationality(profile.nationality);
-
-      if (profile.primaryPhone) setPrimaryPhone(profile.primaryPhone);
-      if (profile.secondaryPhone) setSecondaryPhone(profile.secondaryPhone);
-      if (profile.emergencyContact) {
-        setEmergencyName(profile.emergencyContact.fullName || "");
-        setEmergencyRelation(profile.emergencyContact.relationship || "Parent");
-        setEmergencyPhone(profile.emergencyContact.phone || "");
-      }
-
-      if (profile.permProvince) setPermProvince(profile.permProvince);
-      if (profile.permDistrict) setPermDistrict(profile.permDistrict);
-      if (profile.permMunicipality) setPermMunicipality(profile.permMunicipality);
-      if (profile.permWardNumber) setPermWardNumber(profile.permWardNumber);
-
-      if (profile.sameAsPermanent !== undefined) setSameAsPermanent(profile.sameAsPermanent);
-      if (profile.tempCountry) setTempCountry(profile.tempCountry);
-      if (profile.tempProvince) setTempProvince(profile.tempProvince);
-      if (profile.tempDistrict) setTempDistrict(profile.tempDistrict);
-      if (profile.tempMunicipality) setTempMunicipality(profile.tempMunicipality);
-      if (profile.tempWardNumber) setTempWardNumber(profile.tempWardNumber);
-      if (profile.tempTole) setTempTole(profile.tempTole);
-      if (profile.tempStreetAddress) setTempStreetAddress(profile.tempStreetAddress);
-
-      if (profile.fatherName) setFatherName(profile.fatherName);
-      if (profile.fatherNameNepali) setFatherNameNepali(profile.fatherNameNepali);
-      if (profile.motherName) setMotherName(profile.motherName);
-      if (profile.motherNameNepali) setMotherNameNepali(profile.motherNameNepali);
-      if (profile.grandfatherName) setGrandfatherName(profile.grandfatherName);
-      if (profile.grandfatherNameNepali) setGrandfatherNameNepali(profile.grandfatherNameNepali);
-      if (profile.spouseName) setSpouseName(profile.spouseName);
-      if (profile.spouseNameNepali) setSpouseNameNepali(profile.spouseNameNepali);
-
-      if (profile.profilePhoto) {
-        setProfilePhoto(profile.profilePhoto);
-        setProfilePhotoPreview(profile.profilePhoto);
-      }
-
-      const doc = data?.document || {};
-      const userRec = data?.user || user || {};
-      if (profile.citizenshipType || doc.citizenshipType) setCitizenshipType(profile.citizenshipType || doc.citizenshipType || "By Descent");
-      if (profile.citizenshipIssueDate || doc.citizenshipIssueDate || doc.issueDate) setCitizenshipIssueDate(profile.citizenshipIssueDate || doc.citizenshipIssueDate || doc.issueDate || "");
-      if (profile.citizenshipIssueDistrict || doc.citizenshipIssueDistrict || doc.issueDistrict) setCitizenshipIssueDistrict(profile.citizenshipIssueDistrict || doc.citizenshipIssueDistrict || doc.issueDistrict || "Kathmandu");
-      if (profile.citizenshipFrontImage || doc.citizenshipFrontImage) setCitizenshipFrontImage(profile.citizenshipFrontImage || doc.citizenshipFrontImage || "");
-      if (profile.citizenshipBackImage || doc.citizenshipBackImage) setCitizenshipBackImage(profile.citizenshipBackImage || doc.citizenshipBackImage || "");
-      if (profile.nidFrontImage || doc.nidFrontImage) setNidFrontImage(profile.nidFrontImage || doc.nidFrontImage || "");
-      if (profile.voterCardImage || doc.voterCardImage) setVoterCardImage(profile.voterCardImage || doc.voterCardImage || "");
-      if (profile.signatureImage || doc.signatureImage) setSignatureImage(profile.signatureImage || doc.signatureImage || "");
-      if (profile.fingerprintImage || userRec.fingerprintImage) setFingerprintImage(profile.fingerprintImage || userRec.fingerprintImage || "");
-      if (profile.fingerprintLeftImage || userRec.fingerprintLeftImage) setFingerprintLeftImage(profile.fingerprintLeftImage || userRec.fingerprintLeftImage || "");
-      if (profile.fingerprintRightImage || userRec.fingerprintRightImage) setFingerprintRightImage(profile.fingerprintRightImage || userRec.fingerprintRightImage || "");
-      if (profile.faceImage || userRec.faceImage) setFaceImage(profile.faceImage || userRec.faceImage || "");
-      if (profile.faceTemplate || userRec.faceTemplate) setFaceTemplate(profile.faceTemplate || userRec.faceTemplate || null);
-      // Fetch Political Parties & Active Elections
       try {
-        const [partiesRes, electionsRes] = await Promise.all([
-          fetch("/api/parties"),
-          fetch("/api/elections"),
-        ]);
-        if (partiesRes.ok) {
-          const partiesData = await partiesRes.json();
-          setPoliticalParties(partiesData.parties || []);
-        }
-        if (electionsRes.ok) {
-          const electionsData = await electionsRes.json();
-          setActiveElectionsList(electionsData.elections || []);
-        }
-      } catch (optErr) {
-        console.error("Failed to load political options:", optErr);
-      }
+        setLoading(true);
+        const [profileResult, partiesResult, electionsResult, candidateResult] =
+          await Promise.allSettled([
+            fetchWithCache<any>(
+              "/api/profile/me",
+              { headers: authHeaders, signal },
+              20_000,
+            ),
+            isCandidate
+              ? fetchWithCache<any>("/api/parties", { signal }, 60_000)
+              : Promise.resolve(null),
+            isCandidate
+              ? fetchWithCache<any>("/api/elections", { signal }, 20_000)
+              : Promise.resolve(null),
+            isCandidate
+              ? fetchWithCache<any>(
+                  "/api/candidates/profile/me",
+                  { headers: authHeaders, signal },
+                  20_000,
+                )
+              : Promise.resolve(null),
+          ]);
 
-      // If user is candidate, fetch candidate profile
-      if (user?.role === "Candidate" || user?.role === "candidate") {
-        try {
-          const candRes = await fetch("/api/candidates/profile/me", {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          if (candRes.ok) {
-            const candData = await candRes.json();
-            const cand = candData.candidate || {};
-            if (cand.biography) setCandidateBio(cand.biography);
-            if (cand.party) setCandidateParty(cand.party);
-            if (cand.electionId) setCandidateElectionId(cand.electionId);
-            if (cand.manifestoText) setCandidateManifesto(cand.manifestoText);
-            if (cand.experience) setCandidateExperience(cand.experience);
-            if (cand.officialWebsite || cand.website) setCandidateWebsite(cand.officialWebsite || cand.website || "");
-            if (cand.photoUrl || cand.candidatePhoto) setProfilePhoto(cand.photoUrl || cand.candidatePhoto || "");
-          }
-        } catch (candErr) {
-          console.error("Failed to load candidate profile:", candErr);
+        if (signal?.aborted) return;
+        if (profileResult.status !== "fulfilled") {
+          throw profileResult.reason || new Error("Failed to fetch current profile from database.");
+        }
+
+        const data = profileResult.value;
+        const profile = data?.profile || {};
+
+        // Populate verified fields
+        setVerifiedInfo({
+          fullName: profile.personal?.fullName || profile.fullName || user?.fullName || "",
+          username: profile.username || user?.username || "",
+          email: profile.contactInfo?.email || profile.email || user?.email || "",
+          dob: profile.personal?.dob || profile.dob || user?.dob || "",
+          gender: profile.personal?.gender || profile.gender || user?.gender || "Male",
+          citizenshipNumber: profile.citizenshipNumber || user?.citizenshipNumber || "",
+          nationalID: profile.nidNumber || user?.nationalID || "",
+          voterId: profile.voterIdNumber || "VOT-NEPAL-889102",
+          verificationStatus: user?.isVerified ? "Verified" : "Pending",
+        });
+
+        // Populate editable fields
+        if (profile.fullNameNepali) setFullNameNepali(profile.fullNameNepali);
+        if (profile.maritalStatus) setMaritalStatus(profile.maritalStatus);
+        if (profile.educationStatus || profile.educationLevel)
+          setEducationStatus(profile.educationStatus || profile.educationLevel);
+        if (profile.occupation) setOccupation(profile.occupation);
+        if (profile.bloodGroup) setBloodGroup(profile.bloodGroup);
+        if (profile.nationality) setNationality(profile.nationality);
+
+        if (profile.primaryPhone) setPrimaryPhone(profile.primaryPhone);
+        if (profile.secondaryPhone) setSecondaryPhone(profile.secondaryPhone);
+        if (profile.emergencyContact) {
+          setEmergencyName(profile.emergencyContact.fullName || "");
+          setEmergencyRelation(profile.emergencyContact.relationship || "Parent");
+          setEmergencyPhone(profile.emergencyContact.phone || "");
+        }
+
+        if (profile.permProvince) setPermProvince(profile.permProvince);
+        if (profile.permDistrict) setPermDistrict(profile.permDistrict);
+        if (profile.permMunicipality) setPermMunicipality(profile.permMunicipality);
+        if (profile.permWardNumber) setPermWardNumber(profile.permWardNumber);
+
+        if (profile.sameAsPermanent !== undefined) setSameAsPermanent(profile.sameAsPermanent);
+        if (profile.tempCountry) setTempCountry(profile.tempCountry);
+        if (profile.tempProvince) setTempProvince(profile.tempProvince);
+        if (profile.tempDistrict) setTempDistrict(profile.tempDistrict);
+        if (profile.tempMunicipality) setTempMunicipality(profile.tempMunicipality);
+        if (profile.tempWardNumber) setTempWardNumber(profile.tempWardNumber);
+        if (profile.tempTole) setTempTole(profile.tempTole);
+        if (profile.tempStreetAddress) setTempStreetAddress(profile.tempStreetAddress);
+
+        if (profile.fatherName) setFatherName(profile.fatherName);
+        if (profile.fatherNameNepali) setFatherNameNepali(profile.fatherNameNepali);
+        if (profile.motherName) setMotherName(profile.motherName);
+        if (profile.motherNameNepali) setMotherNameNepali(profile.motherNameNepali);
+        if (profile.grandfatherName) setGrandfatherName(profile.grandfatherName);
+        if (profile.grandfatherNameNepali) setGrandfatherNameNepali(profile.grandfatherNameNepali);
+        if (profile.spouseName) setSpouseName(profile.spouseName);
+        if (profile.spouseNameNepali) setSpouseNameNepali(profile.spouseNameNepali);
+
+        if (profile.profilePhoto) {
+          setProfilePhoto(profile.profilePhoto);
+          setProfilePhotoPreview(profile.profilePhoto);
+        }
+
+        const doc = data?.document || {};
+        const userRec = data?.user || user || {};
+        if (profile.citizenshipType || doc.citizenshipType) setCitizenshipType(profile.citizenshipType || doc.citizenshipType || "By Descent");
+        if (profile.citizenshipIssueDate || doc.citizenshipIssueDate || doc.issueDate) setCitizenshipIssueDate(profile.citizenshipIssueDate || doc.citizenshipIssueDate || doc.issueDate || "");
+        if (profile.citizenshipIssueDistrict || doc.citizenshipIssueDistrict || doc.issueDistrict) setCitizenshipIssueDistrict(profile.citizenshipIssueDistrict || doc.citizenshipIssueDistrict || doc.issueDistrict || "Kathmandu");
+        if (profile.citizenshipFrontImage || doc.citizenshipFrontImage) setCitizenshipFrontImage(profile.citizenshipFrontImage || doc.citizenshipFrontImage || "");
+        if (profile.citizenshipBackImage || doc.citizenshipBackImage) setCitizenshipBackImage(profile.citizenshipBackImage || doc.citizenshipBackImage || "");
+        if (profile.nidFrontImage || doc.nidFrontImage) setNidFrontImage(profile.nidFrontImage || doc.nidFrontImage || "");
+        if (profile.voterCardImage || doc.voterCardImage) setVoterCardImage(profile.voterCardImage || doc.voterCardImage || "");
+        if (profile.signatureImage || doc.signatureImage) setSignatureImage(profile.signatureImage || doc.signatureImage || "");
+        if (profile.fingerprintImage || userRec.fingerprintImage) setFingerprintImage(profile.fingerprintImage || userRec.fingerprintImage || "");
+        if (profile.fingerprintLeftImage || userRec.fingerprintLeftImage) setFingerprintLeftImage(profile.fingerprintLeftImage || userRec.fingerprintLeftImage || "");
+        if (profile.fingerprintRightImage || userRec.fingerprintRightImage) setFingerprintRightImage(profile.fingerprintRightImage || userRec.fingerprintRightImage || "");
+        if (profile.faceImage || userRec.faceImage) setFaceImage(profile.faceImage || userRec.faceImage || "");
+        if (profile.faceTemplate || userRec.faceTemplate) setFaceTemplate(profile.faceTemplate || userRec.faceTemplate || null);
+
+        if (partiesResult.status === "fulfilled" && partiesResult.value) {
+          setPoliticalParties(partiesResult.value.parties || []);
+        }
+        if (electionsResult.status === "fulfilled" && electionsResult.value) {
+          setActiveElectionsList(electionsResult.value.elections || []);
+        }
+        if (candidateResult.status === "fulfilled" && candidateResult.value?.candidate) {
+          const cand = candidateResult.value.candidate;
+          if (cand.biography) setCandidateBio(cand.biography);
+          if (cand.party) setCandidateParty(cand.party);
+          if (cand.electionId) setCandidateElectionId(cand.electionId);
+          if (cand.manifestoText) setCandidateManifesto(cand.manifestoText);
+          if (cand.experience) setCandidateExperience(cand.experience);
+          if (cand.officialWebsite || cand.website) setCandidateWebsite(cand.officialWebsite || cand.website || "");
+          if (cand.photoUrl || cand.candidatePhoto) setProfilePhoto(cand.photoUrl || cand.candidatePhoto || "");
+        }
+      } catch (err: any) {
+        if (err?.name !== "AbortError" && !signal?.aborted) {
+          setErrorMsg(err.message || "Failed to load current profile");
+        }
+      } finally {
+        if (!signal?.aborted) {
+          setLoading(false);
         }
       }
-    } catch (err: any) {
-      setErrorMsg(err.message || "Failed to load current profile");
-    } finally {
-      setLoading(false);
-    }
-  }, [token, user]);
+    },
+    [token, user?.id, user?.role],
+  );
 
   useEffect(() => {
-    fetchLatestProfile();
+    const controller = new AbortController();
+    void fetchLatestProfile(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [fetchLatestProfile]);
 
   const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2055,17 +2066,41 @@ export default function EditProfile({
 
         {/* Tab 2: Security & Credentials */}
         {activeTab === "security" && (
-          <ProfileSecuritySettings token={token} user={user} />
+          <React.Suspense
+            fallback={
+              <div className="py-10 text-center text-xs text-slate-400">
+                Loading security settings…
+              </div>
+            }
+          >
+            <ProfileSecuritySettings token={token} user={user} />
+          </React.Suspense>
         )}
 
         {/* Tab 3: Notification Alerts */}
         {activeTab === "notifications" && (
-          <ProfileNotificationSettings token={token} user={user} />
+          <React.Suspense
+            fallback={
+              <div className="py-10 text-center text-xs text-slate-400">
+                Loading notification settings…
+              </div>
+            }
+          >
+            <ProfileNotificationSettings token={token} user={user} />
+          </React.Suspense>
         )}
 
         {/* Tab 4: Privacy & Data Rights */}
         {activeTab === "privacy" && (
-          <ProfilePrivacySettings token={token} user={user} profile={verifiedInfo} />
+          <React.Suspense
+            fallback={
+              <div className="py-10 text-center text-xs text-slate-400">
+                Loading privacy settings…
+              </div>
+            }
+          >
+            <ProfilePrivacySettings token={token} user={user} profile={verifiedInfo} />
+          </React.Suspense>
         )}
       </main>
 

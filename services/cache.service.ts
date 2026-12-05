@@ -22,6 +22,10 @@ export class CacheService {
     return entry.value;
   }
 
+  static async delete(key: string): Promise<boolean> {
+    return this.cache.delete(key);
+  }
+
   static async deletePattern(pattern: string) {
     const regex = new RegExp(
       `^${pattern.replace(/\*/g, ".*").replace(/\?/g, ".")}$`,

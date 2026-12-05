@@ -121,20 +121,21 @@ export default function PublicNavbar({
             </button>
           </div>
 
-          {/* Mobile menu button */}
-          <div className="flex sm:hidden items-center gap-2">
+          {/* Mobile & Tablet menu button (visible <1024px so tablets always have nav) */}
+          <div className="flex lg:hidden items-center gap-2">
             <button
               type="button"
               onClick={() => setTheme(isLight ? "dark" : "light")}
-              aria-label="Toggle Theme"
-              className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300"
+              aria-label={isLight ? "Switch to dark mode" : "Switch to light mode"}
+              className="sm:hidden p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300"
             >
               {isLight ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
             </button>
             <button
               type="button"
               onClick={() => setMobileMenuOpen((prev) => !prev)}
-              aria-label="Toggle menu"
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileMenuOpen}
               className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-200"
             >
               {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
@@ -143,14 +144,15 @@ export default function PublicNavbar({
         </div>
       </div>
 
-      {/* Mobile Drawer Menu */}
+      {/* Mobile & Tablet Drawer Menu */}
       {mobileMenuOpen && (
-        <div className="sm:hidden border-t border-slate-200 dark:border-slate-850 bg-white/95 dark:bg-slate-950/95 backdrop-blur-lg px-4 pt-3 pb-6 space-y-2 animate-fadeIn">
-          <nav className="flex flex-col gap-1">
+        <div className="lg:hidden border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-lg px-4 pt-3 pb-6 space-y-2 animate-fade-in">
+          <nav aria-label="Mobile navigation" className="flex flex-col gap-1">
             {navLinks.map((link) => (
               <button
                 key={link.path}
                 type="button"
+                aria-current={currentPath === link.path ? "page" : undefined}
                 onClick={() => handleNav(link.path)}
                 className={`w-full text-left px-4 py-2.5 rounded-xl text-xs font-semibold transition-all ${
                   currentPath === link.path

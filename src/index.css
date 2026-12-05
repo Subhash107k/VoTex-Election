@@ -3,12 +3,11 @@
    Professional Digital Voting Platform
    ============================================ */
 
-/* Google Fonts Import */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+/* Google Fonts are loaded non-blocking via index.html <link rel="preconnect"> */
 
 /* Tailwind CSS Import */
 @import "tailwindcss";
-@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant dark (&:where(.dark, .dark *, .high-contrast, .high-contrast *));
 
 /* ============================================
    Theme Configuration
@@ -229,72 +228,66 @@
 }
 
 /* ============================================
-   Base Styles
+   Base Styles (Layered for Tailwind v4 compatibility)
    ============================================ */
 
-html {
-  background: var(--surface-page);
-  color: var(--text-primary);
-  font-family: var(--font-sans);
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-rendering: optimizeLegibility;
-  scroll-behavior: smooth;
-  transition: background-color var(--transition-base), color var(--transition-base);
-}
+@layer base {
+  html {
+    background: var(--surface-page);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    scroll-behavior: smooth;
+    transition: background-color var(--transition-base), color var(--transition-base);
+  }
 
-body {
-  margin: 0;
-  padding: 0;
-  min-height: 100vh;
-  background-color: var(--surface-page);
-  color: var(--text-primary);
-  font-size: var(--text-base);
-  line-height: 1.6;
-  transition: background-color var(--transition-base), color var(--transition-base);
-}
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background-color: var(--surface-page);
+    color: var(--text-primary);
+    font-size: var(--text-base);
+    line-height: 1.6;
+    transition: background-color var(--transition-base), color var(--transition-base);
+  }
 
-/* ============================================
-   Interactive Elements
-   ============================================ */
+  button,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    transition: border-color var(--transition-fast),
+      background-color var(--transition-fast),
+      color var(--transition-fast),
+      box-shadow var(--transition-fast);
+  }
 
-button,
-input,
-select,
-textarea {
-  font-family: inherit;
-  transition: border-color var(--transition-fast),
-    background-color var(--transition-fast),
-    color var(--transition-fast),
-    box-shadow var(--transition-fast);
-}
+  button {
+    cursor: pointer;
+  }
 
-button {
-  cursor: pointer;
-}
+  button:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
 
-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
+  a {
+    color: var(--text-link);
+    text-decoration: none;
+    transition: color var(--transition-fast);
+  }
 
-/* ============================================
-   Links
-   ============================================ */
+  a:hover {
+    color: var(--text-link-hover);
+    text-decoration: underline;
+  }
 
-a {
-  color: var(--text-link);
-  text-decoration: none;
-  transition: color var(--transition-fast);
-}
-
-a:hover {
-  color: var(--text-link-hover);
-  text-decoration: underline;
-}
-
-a:visited {
-  color: var(--brand-secondary);
+  a:visited {
+    color: var(--brand-secondary);
+  }
 }
 
 /* ============================================
@@ -742,90 +735,57 @@ a:visited {
   text-wrap: balance;
 }
 
-/* Visually Hidden (Accessibility) */
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border-width: 0;
-}
-
 /* ============================================
-   Responsive Utilities
+   Form Elements (Layered in @layer base so Tailwind utilities win)
    ============================================ */
 
-@media (max-width: 640px) {
-  .hide-mobile {
-    display: none !important;
+@layer base {
+  input[type="text"],
+  input[type="email"],
+  input[type="password"],
+  input[type="number"],
+  input[type="tel"],
+  input[type="url"],
+  input[type="date"],
+  input[type="search"],
+  textarea,
+  select {
+    background-color: var(--surface-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 0.625rem 0.875rem;
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
   }
-}
 
-@media (min-width: 641px) and (max-width: 1024px) {
-  .hide-tablet {
-    display: none !important;
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    border-color: var(--border-focus);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--border-focus) 20%, transparent);
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 1px;
   }
-}
 
-@media (min-width: 1025px) {
-  .hide-desktop {
-    display: none !important;
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--text-tertiary);
   }
-}
 
-/* ============================================
-   Form Elements
-   ============================================ */
+  input:disabled,
+  textarea:disabled,
+  select:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+    background-color: var(--surface-muted);
+  }
 
-input[type="text"],
-input[type="email"],
-input[type="password"],
-input[type="number"],
-input[type="tel"],
-input[type="url"],
-input[type="date"],
-input[type="search"],
-textarea,
-select {
-  background-color: var(--surface-card);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-lg);
-  padding: 0.625rem 0.875rem;
-  color: var(--text-primary);
-  font-size: var(--text-sm);
-  line-height: 1.5;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-}
-
-input:focus,
-textarea:focus,
-select:focus {
-  border-color: var(--border-focus);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--border-focus) 20%, transparent);
-  outline: none;
-}
-
-input::placeholder,
-textarea::placeholder {
-  color: var(--text-tertiary);
-}
-
-input:disabled,
-textarea:disabled,
-select:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-  background-color: var(--surface-muted);
-}
-
-/* Checkbox & Radio */
-input[type="checkbox"],
-input[type="radio"] {
-  accent-color: var(--brand-primary);
+  input[type="checkbox"],
+  input[type="radio"] {
+    accent-color: var(--brand-primary);
+  }
 }
 
 /* ============================================

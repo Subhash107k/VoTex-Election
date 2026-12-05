@@ -14,15 +14,15 @@ export default function Toast({ toast }: ToastProps) {
 
   return (
     <div
-      className={`fixed right-4 top-4 z-50 flex max-w-sm items-center gap-3 rounded-2xl border px-4 py-3 text-sm font-medium text-white shadow-2xl transition-all sm:right-6 sm:top-6 ${
+      className={`fixed right-4 top-4 z-[100] flex max-w-sm items-center gap-3 rounded-2xl border px-4 py-3 text-sm font-medium text-white shadow-2xl transition-all sm:right-6 sm:top-6 ${
         isError
           ? "border-red-500 bg-red-600"
           : "border-emerald-500 bg-emerald-600"
       }`}
-      role="status"
-      aria-live="polite"
+      role={isError ? "alert" : "status"}
+      aria-live={isError ? "assertive" : "polite"}
     >
-      <Icon className="h-5 w-5 shrink-0" />
+      <Icon className="h-5 w-5 shrink-0" aria-hidden="true" />
       <span>{toast.text}</span>
     </div>
   );

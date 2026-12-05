@@ -2,13 +2,14 @@ import dotenv from "dotenv";
 import fs from "fs";
 import http from "http";
 import crypto from "crypto";
+import dns from "dns/promises";
+import net from "net";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import path from "path";
 import { z } from "zod";
-import { createServer as createViteServer } from "vite";
 import { Server as SocketServer } from "socket.io";
 
 export let io: SocketServer;
@@ -27,10 +28,16 @@ import {
 import { verifyFace } from "./middleware/verifyFace.js";
 import { toDate } from "./utils/dateUtils.js";
 import { createFaceVerificationRouter } from "./routes/faceVerification.routes.js";
+import { createFallbackVerificationRouter } from "./routes/fallbackVerification.routes.js";
+import { createFingerprintRouter } from "./routes/fingerprint.routes.js";
 import { createAuthRouter } from "./routes/auth.routes.js";
 import { authController } from "./controllers/auth.controller.js";
 import { FaceVerificationService } from "./services/faceVerification.service.js";
+import { FallbackVerificationService } from "./services/fallbackVerification.service.js";
+import { BallotBoxService } from "./services/ballotBox.service.js";
+import { WebAuthnService } from "./services/webauthn.service.js";
 import {
+  escapeHtml,
   getRegistrationVerificationEmail,
   getWelcomeEmail,
   getPasswordResetRequestEmail,
@@ -88,7 +95,85 @@ const voteHmacSecret = getRuntimeSecret(
   "dev-only-vote-hmac-secret-change-before-production",
 );
 
-const app = express();
+// Derive AES-256-GCM ballot key once at startup via HKDF (avoids blocking event loop per vote)
+const ballotAesKey = Buffer.from(
+  crypto.hkdfSync(
+    "sha256",
+    Buffer.from(ballotEncryptionSecret, "utf8"),
+    Buffer.from("votex-ballot-hkdf-salt-v2", "utf8"),
+    Buffer.from("votex-aes-256-gcm-ballot", "utf8"),
+    32,
+  ),
+);
+
+const ADMIN_STAFF_ROLES = [
+  "Super Administrator",
+  "Administrator",
+  "Election Officer",
+  "Moderator",
+  "Verification Officer",
+  "Support Staff",
+  "FAQ Manager",
+] as const;
+
+export const toSafeUser = (user: any) => {
+  if (!user || typeof user !== "object") return user;
+  const {
+    passwordHash: _ph,
+    faceTemplate: _ft,
+    faceEmbedding: _fe,
+    encryptedFaceTemplate: _eft,
+    fingerprintHash: _fh,
+    unsubscribeToken: _ut,
+    ...safe
+  } = user;
+  return safe;
+};
+
+export const toPublicCandidate = (
+  candidate: any,
+  options?: { includePublishedVoteCount?: boolean },
+) => {
+  if (!candidate || typeof candidate !== "object") return candidate;
+  const {
+    citizenshipNumber: _cn,
+    contactNumber: _phone,
+    emailAddress: _email,
+    email: _e,
+    assetsDeclaration: _assets,
+    criminalRecordDeclaration: _crim,
+    bankDetails: _bank,
+    voteCount,
+    ...publicFields
+  } = candidate;
+  if (options?.includePublishedVoteCount) {
+    return { ...publicFields, voteCount: voteCount || 0 };
+  }
+  return publicFields;
+};
+
+export const computeVoterCommitment = (userId: string, electionId: string): string =>
+  crypto
+    .createHmac("sha256", voteHmacSecret)
+    .update(`${userId}:${electionId}`)
+    .digest("hex");
+
+export const computeBallotIntegrityDigest = (
+  voteId: string,
+  electionId: string,
+  encryptedBallot: string,
+  voteTime: string,
+): { sha256Hash: string; digitalSignature: string } => {
+  const integrityRaw = `${voteId}|${electionId}|${encryptedBallot}|${voteTime}`;
+  const sha256Hash = crypto.createHash("sha256").update(integrityRaw).digest("hex");
+  const digitalSignature = crypto
+    .createHmac("sha256", voteHmacSecret)
+    .update(sha256Hash)
+    .digest("hex");
+  return { sha256Hash, digitalSignature };
+};
+
+export const app = express();
 const PORT = env.PORT;
 
 const shouldTrustProxy =
@@ -177,33 +262,27 @@ app.use(
   }),
 );
 
-const IS_DEV_MODE = process.env.NODE_ENV !== "production";
-const isLocalRequest = (req: any) => {
-  const ip = (req.headers["x-forwarded-for"] as string) || req.socket?.remoteAddress || "";
-  return ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1" || ip.includes("127.0.0.1");
-};
+const SKIP_RATE_LIMITS =
+  process.env.VITEST === "true" && process.env.TEST_ENFORCE_RATE_LIMITS !== "true";
 
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 50000,
+  limit: isProduction ? 1000 : 5000,
   standardHeaders: "draft-8",
   legacyHeaders: false,
   message: { error: "Too many API requests. Please wait before retrying." },
   skip: (req: any) =>
-    IS_DEV_MODE ||
-    isLocalRequest(req) ||
-    req.originalUrl?.includes("/dispatches") ||
-    req.url?.includes("/dispatches") ||
+    SKIP_RATE_LIMITS ||
     req.originalUrl?.includes("/auth/login") ||
     req.url?.includes("/auth/login"),
 });
 
 const loginIpLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 1000,
+  limit: isProduction ? 20 : 100,
   standardHeaders: "draft-8",
   legacyHeaders: false,
-  skip: (req: any) => IS_DEV_MODE || isLocalRequest(req),
+  skip: () => SKIP_RATE_LIMITS,
   message: {
     error: "Too many login attempts from this network location. Please wait before retrying.",
   },
@@ -211,10 +290,10 @@ const loginIpLimiter = rateLimit({
 
 const dispatchLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 3000,
+  limit: isProduction ? 120 : 500,
   standardHeaders: "draft-8",
   legacyHeaders: false,
-  skip: (req: any) => IS_DEV_MODE || isLocalRequest(req),
+  skip: () => SKIP_RATE_LIMITS,
   message: {
     error: "Too many dispatch notification requests. Please wait before retrying.",
   },
@@ -222,10 +301,10 @@ const dispatchLimiter = rateLimit({
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  limit: 3000,
+  limit: isProduction ? 60 : 300,
   standardHeaders: "draft-8",
   legacyHeaders: false,
-  skip: (req: any) => IS_DEV_MODE || isLocalRequest(req),
+  skip: () => SKIP_RATE_LIMITS,
   message: {
     error: "Too many authentication attempts. Please wait before retrying.",
   },
@@ -233,10 +312,10 @@ const authLimiter = rateLimit({
 
 const otpLimiter = rateLimit({
   windowMs: 10 * 60 * 1000,
-  limit: 500,
+  limit: isProduction ? 15 : 100,
   standardHeaders: "draft-8",
   legacyHeaders: false,
-  skip: (req: any) => IS_DEV_MODE || isLocalRequest(req),
+  skip: () => SKIP_RATE_LIMITS,
   message: {
     error: "Too many OTP requests. Please wait before requesting another code.",
   },
@@ -252,8 +331,7 @@ app.get("/api/health", (req, res) => {
 });
 
 app.use("/api", apiLimiter);
-app.use("/api/auth/login", loginIpLimiter);
-app.use("/api/system/dispatches/public", dispatchLimiter);
+app.use(["/api/auth/login", "/api/auth/admin-login"], loginIpLimiter);
 app.use("/api/system/dispatches", dispatchLimiter);
 app.use(
   [
@@ -276,48 +354,20 @@ app.use(
 );
 
 // Body parser with size limits for biometric captures
-app.use(express.json({ limit: "50mb" }));
-app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+app.use(express.json({ limit: "15mb" }));
+app.use(express.urlencoded({ extended: true, limit: "15mb" }));
 
 // Helper Middleware: Require Auth Token
 const authenticateToken = (req: any, res: any, next: any) => {
   const authHeader = req.headers["authorization"];
-  const token = Array.isArray(authHeader)
-    ? authHeader[0]?.split(" ")[1]
-    : authHeader?.split(" ")[1];
-  const devBypassHeader = req.headers["x-votex-dev-bypass"];
-  const isDevBypass =
-    process.env.NODE_ENV !== "production" &&
-    (Array.isArray(devBypassHeader) ? devBypassHeader[0] : devBypassHeader) ===
-      "true";
+  const rawHeader = Array.isArray(authHeader) ? authHeader[0] : authHeader;
+  const token =
+    rawHeader && rawHeader.startsWith("Bearer ")
+      ? rawHeader.slice(7).trim()
+      : "";
 
-  if (!token && !isDevBypass) {
+  if (!token) {
     return res.status(401).json({ error: "Access token is missing" });
-  }
-
-  if (isDevBypass) {
-    const users = Database.getUsers();
-    // Allow selecting a specific dev user via header `x-votex-dev-user` for testing
-    const devUserHeader = req.headers["x-votex-dev-user"];
-    let fallbackUser: any = null;
-    if (devUserHeader) {
-      const devId = Array.isArray(devUserHeader)
-        ? devUserHeader[0]
-        : devUserHeader;
-      fallbackUser = users.find(
-        (u: any) => u.id === devId || u.username === devId,
-      );
-    }
-    if (!fallbackUser) {
-      fallbackUser = users.find((u: any) => u.role === "Voter") || users[0];
-    }
-    if (!fallbackUser) {
-      return res
-        .status(404)
-        .json({ error: "No local user is available for dev bypass." });
-    }
-    req.user = fallbackUser;
-    return next();
   }
 
   const payload = Database.verifyToken(token);
@@ -336,6 +386,13 @@ const authenticateToken = (req: any, res: any, next: any) => {
       });
     }
     return res.status(404).json({ error: "User identity no longer exists" });
+  }
+
+  if (user.isSuspended) {
+    return res.status(403).json({
+      error: "ACCOUNT_SUSPENDED",
+      message: "Your account has been suspended. Please contact an Election Administrator.",
+    });
   }
 
   if ((payload.tokenVersion || 0) !== (user.tokenVersion || 0)) {
@@ -358,6 +415,10 @@ const requireRoles = (...roles: string[]) => {
   };
 };
 
+// Mount fallback & fingerprint/WebAuthn routers BEFORE /api/face so voters who decline
+// facial biometric consent can still request supervised fallback or use platform biometrics!
+app.use("/api", createFallbackVerificationRouter(authenticateToken, requireRoles));
+app.use("/api", createFingerprintRouter(authenticateToken));
 app.use("/api/face", createFaceVerificationRouter(authenticateToken));
 app.use("/api/auth", createAuthRouter(authenticateToken, requireRoles));
 
@@ -471,9 +532,13 @@ app.get(["/api/profile", "/api/profile/my-profile"], authenticateToken, (req: an
       verificationReport: user.verificationReport,
     };
 
-    // If present, rewrite image fields on `profile` and `document` objects as well
-    const safeProfile = profile ? { ...profile } : null;
+    // If present, strip raw biometric templates/secrets and rewrite image fields on `profile` and `document`
+    const safeProfile: any = profile ? { ...profile } : null;
     if (safeProfile) {
+      delete safeProfile.faceTemplate;
+      delete safeProfile.faceEmbedding;
+      delete safeProfile.encryptedFaceTemplate;
+      delete safeProfile.fingerprintHash;
       if (safeProfile.profilePhoto)
         safeProfile.profilePhoto = rewriteImageUrl(safeProfile.profilePhoto);
       if (safeProfile.citizenshipFrontImage)
@@ -516,9 +581,15 @@ app.get(["/api/profile", "/api/profile/my-profile"], authenticateToken, (req: an
         );
     }
 
-    const safeFace = faceVerification ? { ...faceVerification } : null;
-    if (safeFace && safeFace.faceImage)
-      safeFace.faceImage = rewriteImageUrl(safeFace.faceImage);
+    const safeFace: any = faceVerification ? { ...faceVerification } : null;
+    if (safeFace) {
+      delete safeFace.faceTemplate;
+      delete safeFace.faceEmbedding;
+      delete safeFace.encryptedFaceTemplate;
+      delete safeFace.capturedImageHash;
+      if (safeFace.faceImage)
+        safeFace.faceImage = rewriteImageUrl(safeFace.faceImage);
+    }
 
     res.json({
       user: safeUser,
@@ -547,42 +618,180 @@ let dispatchLogs: DispatchLog[] = [];
 
 const createId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
 
-// Image proxy: safely fetch and stream external images so the frontend never
-// embeds third-party image hosts directly. In production this restricts
-// external hosts; in development it's more permissive to aid testing.
-app.get("/api/image-proxy", async (req: any, res: any) => {
+const isPrivateOrDisallowedIp = (ip: string): boolean => {
+  if (/^::ffff:/i.test(ip) && !net.isIPv4(ip.replace(/^::ffff:/i, ""))) {
+    return true;
+  }
+  const normalized = ip.replace(/^::ffff:/i, "").toLowerCase();
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    return (
+      parts[0] === 0 ||
+      parts[0] === 10 ||
+      parts[0] === 127 ||
+      parts[0] >= 224 ||
+      (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) ||
+      (parts[0] === 169 && parts[1] === 254) ||
+      (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+      (parts[0] === 192 &&
+        (parts[1] === 0 || parts[1] === 168 ||
+          (parts[1] === 88 && parts[2] === 99))) ||
+      (parts[0] === 198 &&
+        (parts[1] === 18 || parts[1] === 19 ||
+          (parts[1] === 51 && parts[2] === 100))) ||
+      (parts[0] === 203 && parts[1] === 0 && parts[2] === 113)
+    );
+  }
+  return (
+    normalized === "::" ||
+    normalized === "::1" ||
+    normalized.startsWith("fc") ||
+    normalized.startsWith("fd") ||
+    normalized.startsWith("fe8") ||
+    normalized.startsWith("fe9") ||
+    normalized.startsWith("fea") ||
+    normalized.startsWith("feb") ||
+    normalized.startsWith("fec") ||
+    normalized.startsWith("fed") ||
+    normalized.startsWith("fee") ||
+    normalized.startsWith("fef") ||
+    normalized.startsWith("ff") ||
+    normalized.startsWith("2001:db8:")
+  );
+};
+
+const DEFAULT_IMAGE_PROXY_ALLOWLIST = new Set([
+  "images.unsplash.com",
+  "res.cloudinary.com",
+  "ui-avatars.com",
+]);
+const ALLOWED_PROXY_IMAGE_MIME = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+]);
+const MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024;
+
+// Hardened Image Proxy: authenticated, SSRF-protected, no redirects, raster-only
+app.get("/api/image-proxy", authenticateToken, async (req: any, res: any) => {
   try {
-    const url = String(req.query.url || "").trim();
+    const url =
+      typeof req.query.url === "string" ? req.query.url.trim() : "";
     if (!url) return res.status(400).json({ error: "Missing url parameter" });
 
     let parsed: URL;
     try {
       parsed = new URL(url);
-    } catch (e) {
+    } catch {
       return res.status(400).json({ error: "Invalid url parameter" });
     }
 
-    if (!["http:", "https:"].includes(parsed.protocol)) {
+    if (parsed.protocol !== "https:" && (isProduction || parsed.protocol !== "http:")) {
       return res.status(400).json({ error: "Unsupported protocol" });
     }
 
-    const allowedDev = true;
-    const allowedHostsInProd = ["assets.myvotex.example", "cdn.mygov.example"];
-    if (isProduction && !allowedHostsInProd.includes(parsed.hostname)) {
+    if (parsed.username || parsed.password) {
+      return res.status(400).json({ error: "URL credentials are not permitted" });
+    }
+
+    const portIsAllowed =
+      parsed.protocol === "https:"
+        ? !parsed.port || parsed.port === "443"
+        : !isProduction && (!parsed.port || parsed.port === "80");
+    if (!portIsAllowed) {
+      return res.status(400).json({ error: "Target port is not permitted" });
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".internal") ||
+      isPrivateOrDisallowedIp(host)
+    ) {
+      return res.status(403).json({ error: "Target host is not permitted" });
+    }
+
+    const configuredAllowlist = String(process.env.IMAGE_PROXY_ALLOWLIST || "")
+      .split(",")
+      .map((h) => h.trim().toLowerCase().replace(/\.$/, ""))
+      .filter(Boolean);
+    const allowedHosts = new Set([
+      ...DEFAULT_IMAGE_PROXY_ALLOWLIST,
+      ...configuredAllowlist,
+    ]);
+    if (!allowedHosts.has(host)) {
       return res.status(403).json({ error: "External image host not allowed" });
     }
 
-    const upstream = await fetch(url, { method: "GET" });
-    if (!upstream.ok)
-      return res.status(502).json({ error: "Failed to fetch remote image" });
+    if (host === "ui-avatars.com") {
+      parsed.searchParams.set("format", "png");
+    }
 
-    const contentType =
-      upstream.headers.get("content-type") || "application/octet-stream";
-    res.setHeader("content-type", contentType);
-    const buffer = Buffer.from(await upstream.arrayBuffer());
+    try {
+      const resolved = await dns.lookup(host, { all: true });
+      if (resolved.length === 0 || resolved.some((entry) => isPrivateOrDisallowedIp(entry.address))) {
+        return res.status(403).json({ error: "Target IP address is not permitted" });
+      }
+    } catch {
+      return res.status(400).json({ error: "Unable to resolve image host" });
+    }
+
+    const upstream = await fetch(parsed.toString(), {
+      method: "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!upstream.ok) {
+      return res.status(502).json({ error: "Failed to fetch remote image" });
+    }
+
+    const rawContentType = (upstream.headers.get("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!ALLOWED_PROXY_IMAGE_MIME.has(rawContentType)) {
+      return res.status(415).json({ error: "Only PNG, JPEG, WebP, or GIF images are permitted" });
+    }
+
+    const rawContentLength = upstream.headers.get("content-length");
+    const contentLength =
+      rawContentLength === null ? 0 : Number(rawContentLength);
+    if (
+      rawContentLength !== null &&
+      (!Number.isFinite(contentLength) || contentLength > MAX_PROXY_IMAGE_BYTES)
+    ) {
+      return res.status(413).json({ error: "Remote image exceeds 5MB size limit" });
+    }
+
+    const reader = upstream.body?.getReader();
+    if (!reader) {
+      return res.status(502).json({ error: "Remote image response was empty" });
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_PROXY_IMAGE_BYTES) {
+        await reader.cancel();
+        return res.status(413).json({ error: "Remote image exceeds 5MB size limit" });
+      }
+      chunks.push(Buffer.from(value));
+    }
+
+    const buffer = Buffer.concat(chunks, totalBytes);
+    res.setHeader("Content-Type", rawContentType);
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "sandbox");
+    res.setHeader("Cache-Control", "private, max-age=300");
     return res.send(buffer);
-  } catch (err: any) {
-    return res.status(500).json({ error: err?.message || "Proxy error" });
+  } catch {
+    return res.status(502).json({ error: "Unable to proxy requested image" });
   }
 });
 const validateDocumentImage = (value: unknown, fieldName: string) => {
@@ -974,98 +1183,7 @@ app.get(
   },
 );
 
-app.get("/api/system/dispatches/public", async (req, res) => {
-  try {
-    const logs = await Database.getDispatchLogs();
-    res.json({ logs: Array.isArray(logs) ? logs.filter((l: any) => l.isPublic) : [] });
-  } catch {
-    res.json({ logs: [] });
-  }
-});
-
-app.get("/api/admin/seed-demo", async (req, res) => {
-  if (isProduction && process.env.ALLOW_DEMO_SEED !== "true") {
-    return res.status(403).json({
-      success: false,
-      message: "Demo database seeding is disabled in production.",
-    });
-  }
-  try {
-    const passwordHash = bcrypt.hashSync("Password123!", 10);
-    const users = await Database.getUsers();
-
-    const seedUsers = [
-      {
-        id: "usr_seed_admin", fullName: "System Administrator", username: "admin", nationalID: "ADMIN001",
-        email: "admin@votex.gov", mobile: "+9779800000000", passwordHash, role: "Administrator",
-        isVerified: true, isApproved: true, isSuspended: false, isProfileComplete: true, accountStatus: "Approved",
-        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-      ...Array.from({ length: 5 }).map((_, i) => ({
-        id: `usr_seed_voter_${i + 1}`, fullName: `Sample Voter ${i + 1}`, username: `voter${i + 1}`,
-        nationalID: `VOTER00${i + 1}`, email: `voter${i + 1}@votex.gov`, mobile: `+977980000000${i + 1}`,
-        passwordHash, role: "Voter", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-        faceImage: "data:image/jpeg;base64,/9j/4AAQSkZJRg==", profilePhoto: `https://ui-avatars.com/api/?name=Voter+${i + 1}`,
-      })),
-      {
-        id: "usr_seed_cand_1", fullName: "Gagan Thapa", username: "candidate1", nationalID: "CAND001",
-        citizenshipNumber: "99901-0001-C1", email: "gagan.thapa@nc.org.np", mobile: "+9779800000010",
-        passwordHash, role: "Candidate", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-      {
-        id: "usr_seed_cand_2", fullName: "Gokarna Bista", username: "candidate2", nationalID: "CAND002",
-        citizenshipNumber: "99902-0002-C2", email: "gokarna.bista@cpnuml.org", mobile: "+9779800000011",
-        passwordHash, role: "Candidate", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-      {
-        id: "usr_seed_cand_3", fullName: "Barshaman Pun", username: "candidate3", nationalID: "CAND003",
-        citizenshipNumber: "99903-0003-C3", email: "barshaman.pun@cpmmaoist.org", mobile: "+9779800000012",
-        passwordHash, role: "Candidate", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-      {
-        id: "usr_seed_cand_4", fullName: "Swarnim Wagle", username: "candidate4", nationalID: "CAND004",
-        citizenshipNumber: "99904-0004-C4", email: "swarnim.wagle@rsp.org.np", mobile: "+9779800000013",
-        passwordHash, role: "Candidate", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-      {
-        id: "usr_seed_cand_5", fullName: "Rajendra Lingden", username: "candidate5", nationalID: "CAND005",
-        citizenshipNumber: "99905-0005-C5", email: "rajendra.lingden@rpp.org.np", mobile: "+9779800000014",
-        passwordHash, role: "Candidate", isVerified: true, isApproved: true, isSuspended: false,
-        isProfileComplete: true, accountStatus: "Approved", createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(), tokenVersion: 0,
-      },
-    ];
-
-    for (const u of seedUsers) {
-      const idx = users.findIndex((x) => x.id === u.id || x.username === u.username);
-      if (idx >= 0) users[idx] = u as any;
-      else users.push(u as any);
-    }
-    await Database.saveUsers(users);
-
-    res.json({
-      success: true,
-      message: "Successfully seeded 1 Admin, 5 Voters, 5 Candidates, 5 Parties, and 2 Active Elections into MongoDB Atlas!",
-      seededAccounts: [
-        { role: "Administrator", username: "admin", password: "Password123!" },
-        { role: "Voters", count: 5, usernames: ["voter1", "voter2", "voter3", "voter4", "voter5"], password: "Password123!" },
-        { role: "Candidates", count: 5, usernames: ["candidate1", "candidate2", "candidate3", "candidate4", "candidate5"], password: "Password123!" },
-      ],
-    });
-  } catch (error: any) {
-    res.status(500).json({ error: "Failed to seed demo data", details: error.message });
-  }
-});
+// Public dispatch leakage endpoint and HTTP demo seed endpoint intentionally removed for security.
 
 app.post(
   "/api/system/dispatches/clear",
@@ -1087,6 +1205,7 @@ app.get("/api/public/stats", (req, res) => {
     const elections = Database.getElections();
     const candidates = Database.getCandidates();
     const votes = Database.getVotes();
+    const anonymousBallots = Database.getAnonymousBallotsSync();
 
     const registeredVoters = users.filter((u) => u.role === "Voter").length;
     const verifiedVoters = users.filter(
@@ -1094,8 +1213,9 @@ app.get("/api/public/stats", (req, res) => {
     ).length;
     const electionsConducted = elections.length;
     const totalCandidates = candidates.length;
-    const votesCast = votes.length;
+    const votesCast = anonymousBallots.length + votes.length;
 
+    res.setHeader("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
     res.json({
       registeredVoters,
       verifiedVoters,
@@ -1254,8 +1374,9 @@ app.put(
       return res.status(404).json({ error: "Election target not found" });
     }
 
-    if (status === "Published") {
-      const publicationReadyAt = new Date(election.endDate);
+    if (status === "Published" || resultsPublished === true) {
+      const targetEndDate = endDate || election.endDate;
+      const publicationReadyAt = new Date(targetEndDate);
       if (
         Number.isNaN(publicationReadyAt.getTime()) ||
         new Date() < publicationReadyAt
@@ -1270,7 +1391,10 @@ app.put(
 
     if (title) election.title = title;
     if (description) election.description = description;
-    if (status) election.status = status;
+    if (status) {
+      election.status = status;
+      (election as any).isActive = status === "Active";
+    }
     if (type) election.type = type;
     if (startDate) election.startDate = startDate;
     if (endDate) election.endDate = endDate;
@@ -1278,7 +1402,7 @@ app.put(
     if (status === "Published") {
       election.resultsPublished = true;
     } else if (resultsPublished !== undefined) {
-      election.resultsPublished = resultsPublished;
+      election.resultsPublished = Boolean(resultsPublished);
     }
 
     Database.saveElections(elections);
@@ -1571,10 +1695,39 @@ const normalizeCandidatePayload = (
 
 app.get("/api/candidates", (req, res) => {
   const { electionId, includePending } = req.query;
-  const candidates = Database.getCandidates();
+  const authHeader = req.headers["authorization"];
+  const rawToken =
+    typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+  const tokenPayload = rawToken ? Database.verifyToken(rawToken) : null;
+  const isAdminCaller = Boolean(
+    tokenPayload &&
+      ["Super Administrator", "Administrator", "Election Officer"].includes(
+        tokenPayload.role,
+      ),
+  );
 
-  let list = candidates.map((c) => normalizeCandidatePayload({}, c));
-  if (includePending !== "true") {
+  const elections = Database.getElections();
+  const electionById = new Map(elections.map((e) => [e.id, e]));
+  const candidates = Database.getCandidates();
+  let list = candidates.map((c) => {
+    const normalized = normalizeCandidatePayload({}, c);
+    const parentElection = electionById.get(c.electionId);
+    const canShowCount = Boolean(
+      parentElection && canExposePublishedResults(parentElection),
+    );
+    if (isAdminCaller) {
+      if (canShowCount) return normalized;
+      const { voteCount: _vc, ...sealedCandidate } = normalized as any;
+      return { ...sealedCandidate, talliesSealed: true };
+    }
+    return toPublicCandidate(normalized, {
+      includePublishedVoteCount: canShowCount,
+    });
+  });
+
+  if (includePending !== "true" || !isAdminCaller) {
     list = list.filter(
       (c) =>
         c.isVisible !== false &&
@@ -1614,36 +1767,54 @@ app.get("/api/candidates/profile/me", authenticateToken, (req: any, res) => {
   }
 });
 
-// GET candidate analytics
-app.get("/api/candidates/:id/analytics", authenticateToken, (req: any, res) => {
+// GET candidate analytics (restricted to candidate owner or admin; hides live tally until results published)
+app.get("/api/candidates/:id/analytics", authenticateToken, async (req: any, res) => {
   try {
     const { id } = req.params;
     const candidates = Database.getCandidates();
-    const candidate = candidates.find((c) => c.id === id || c.userId === id || c.userId === req.user.id);
+    const candidate = candidates.find((c) => c.id === id || c.userId === id);
 
     if (!candidate) {
       return res.status(404).json({ error: "Candidate not found" });
     }
 
-    const votes = Database.getVotes();
-    const candidateVotes = votes.filter((v) => v.candidateId === candidate.id).length;
+    const isAdmin = ["Super Administrator", "Administrator", "Election Officer"].includes(req.user.role);
+    const isOwner = candidate.userId === req.user.id || candidate.id === req.user.id;
+    if (!isAdmin && !isOwner) {
+      return res.status(403).json({ error: "Not authorized to view this candidate's analytics" });
+    }
+
+    const election = Database.getElections().find((e) => e.id === candidate.electionId);
+    const resultsArePublished = election ? canExposePublishedResults(election) : false;
+    // Ballot secrecy: NEVER expose live per-candidate tallies while election is open
+    const tally = resultsArePublished && election
+      ? await Database.getElectionTally(election.id)
+      : null;
+    const legacyVotes = resultsArePublished
+      ? Database.getVotes().filter((v) => v.candidateId === candidate.id).length
+      : 0;
+    const candidateVotes = resultsArePublished
+      ? (tally?.countsByCandidate?.[candidate.id] ?? legacyVotes)
+      : null;
 
     res.json({
       candidateId: candidate.id,
-      views: (candidate as any).views || 124,
-      viewsTrend: 12,
-      supporters: (candidate as any).supporters || candidateVotes,
-      supportersTrend: 5,
-      endorsements: (candidate as any).endorsements || 14,
-      feedbacks: (candidate as any).feedbacks || 3,
+      views: (candidate as any).views || 0,
+      viewsTrend: 0,
+      supporters: (candidate as any).supporters || 0,
+      supportersTrend: 0,
+      endorsements: (candidate as any).endorsements || 0,
+      feedbacks: (candidate as any).feedbacks || 0,
       voteCount: candidateVotes,
+      resultsPublished: resultsArePublished,
+      talliesSealed: !resultsArePublished,
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
 
-// GET candidate public profile
+// GET candidate public profile (strips private PII)
 app.get("/api/candidates/:id/public", (req, res) => {
   try {
     const { id } = req.params;
@@ -1658,7 +1829,11 @@ app.get("/api/candidates/:id/public", (req, res) => {
     const protocol = req.protocol || "http";
     const publicUrl = `${protocol}://${host}/candidates/${candidate.id}`;
 
-    const normalized = normalizeCandidatePayload({}, candidate);
+    const parentElection = Database.getElections().find((e) => e.id === candidate.electionId);
+    const canShowCount = Boolean(parentElection && canExposePublishedResults(parentElection));
+    const normalized = toPublicCandidate(normalizeCandidatePayload({}, candidate), {
+      includePublishedVoteCount: canShowCount,
+    });
 
     res.json({
       candidate: normalized,
@@ -2009,7 +2184,7 @@ app.get(
         document = docs.find((d) => d.userId === candidate.userId) || null;
       }
 
-      res.json({ candidate: normalized, profile, document, user });
+      res.json({ candidate: normalized, profile, document, user: toSafeUser(user) });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
@@ -2263,6 +2438,19 @@ app.delete(
         return res.status(404).json({ error: "Political party not found" });
       }
 
+      const linkedCandidates = Database.getCandidates().filter(
+        (c) =>
+          c.party === party.name ||
+          (party.code && c.party === party.code) ||
+          (c as any).partyId === party.id,
+      );
+      if (linkedCandidates.length > 0) {
+        return res.status(409).json({
+          error: "PARTY_IN_USE",
+          message: `Cannot delete political party "${party.name}" while ${linkedCandidates.length} candidate(s) remain affiliated with it.`,
+        });
+      }
+
       await Database.deletePoliticalParty(id);
 
       const ip =
@@ -2306,51 +2494,299 @@ const getUserAccessState = (user: any) => {
   const isStatusApproved = ["approved", "active"].includes(normalizedStatus);
 
   return {
-    isApproved: user?.isApproved !== false || isStatusApproved,
+    // Explicit boolean false MUST override stale accountStatus strings
+    isApproved:
+      user?.isApproved === false
+        ? false
+        : user?.isApproved === true || isStatusApproved,
     isVerified:
-      user?.isVerified ||
-      isStatusApproved ||
-      !!user?.faceImage ||
-      !!user?.verificationReport,
-    isProfileComplete: !!user?.isProfileComplete,
+      user?.isVerified === false
+        ? false
+        : user?.isVerified === true || isStatusApproved,
+    isProfileComplete: Boolean(user?.isProfileComplete),
     accountStatus:
       user?.accountStatus ||
       (isStatusApproved ? "Active" : "Pending Verification"),
   };
 };
 
-app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
-  let currentStage = "REQUEST_RECEIVED";
-  try {
-    if (process.env.NODE_ENV !== "production") {
-      console.log("[FACE/VOTE DEBUG] stage=REQUEST_RECEIVED");
-    }
+function resolveVerificationAuthFromRequest(req: any): {
+  channel: "face" | "platform_biometric" | "fingerprint" | "supervised_fallback";
+  faceVerificationId?: string;
+  rawFallbackToken?: string;
+  webauthnAssertionId?: string;
+} | null {
+  if (!req.faceVerification?.id) return null;
+  if (
+    req.faceVerification.isFallbackToken &&
+    req.faceVerification.rawFallbackToken
+  ) {
+    return {
+      channel: "supervised_fallback",
+      rawFallbackToken: req.faceVerification.rawFallbackToken,
+    };
+  }
+  if (
+    req.faceVerification.isWebAuthnAssertion &&
+    req.faceVerification.webauthnAssertionId
+  ) {
+    return {
+      channel: "platform_biometric",
+      webauthnAssertionId: req.faceVerification.webauthnAssertionId,
+    };
+  }
+  return {
+    channel: "face",
+    faceVerificationId: req.faceVerification.id,
+  };
+}
 
-    currentStage = "AUTHENTICATION";
-    if (process.env.NODE_ENV !== "production") {
-      console.log("[FACE/VOTE DEBUG] stage=AUTHENTICATION");
-      console.log("[FACE/VOTE DEBUG] authenticated user:", req.user?.id);
-    }
-
-    currentStage = "INPUT_VALIDATION";
-    const { electionId, candidateId, faceVerificationId } = req.body || {};
-    const ip =
-      (req.headers["x-forwarded-for"] as string) ||
-      req.socket?.remoteAddress ||
-      "127.0.0.1";
+// ------------------------------------------------------------------
+// STAGE C — PHASE 1 (Authenticated): Issue Unlinkable Voting Token
+// Validates voter eligibility + biometric/fallback auth, atomically
+// consumes authorization & records election-scoped participation roll,
+// and returns a single-use unlinkable votingToken (NO ballot linkage).
+// ------------------------------------------------------------------
+app.post(
+  "/api/elections/:id/voting-token",
+  authenticateToken,
+  (req: any, _res: any, next: any) => {
+    // Bind route param electionId into body so verifyFace checks the exact target election
+    req.body = { ...(req.body || {}), electionId: req.params.id };
+    next();
+  },
+  verifyFace,
+  async (req: any, res) => {
+    const electionId = req.params.id;
+    const ip = req.ip || req.socket?.remoteAddress || "127.0.0.1";
     const userAgent = req.headers["user-agent"] || "Mozilla/5.0";
 
-    if (process.env.NODE_ENV !== "production") {
-      console.log("[FACE/VOTE DEBUG] stage=INPUT_VALIDATION");
-      console.log("[FACE/VOTE DEBUG] verification payload:", {
+    try {
+      if (req.user.isSuspended) {
+        return res.status(403).json({
+          success: false,
+          error: "ACCOUNT_SUSPENDED",
+          message: "Suspended accounts are not eligible to cast ballots.",
+          code: "ERR_ACCOUNT_SUSPENDED",
+        });
+      }
+      if (!["Voter", "Candidate"].includes(req.user.role)) {
+        return res.status(403).json({
+          success: false,
+          error: "ROLE_NOT_ELIGIBLE_TO_VOTE",
+          message: "Administrative staff accounts cannot cast ballots.",
+          code: "ERR_ROLE_INELIGIBLE",
+        });
+      }
+
+      const accessState = getUserAccessState(req.user);
+      if (
+        !accessState.isApproved ||
+        !accessState.isVerified ||
+        !accessState.isProfileComplete
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "VERIFICATION_INCOMPLETE",
+          message:
+            "Profile verification incomplete. You cannot vote until approved and all security checks are completed.",
+          code: "ERR_VERIFICATION_INCOMPLETE",
+        });
+      }
+
+      const auth = resolveVerificationAuthFromRequest(req);
+      if (!auth) {
+        return res.status(403).json({
+          success: false,
+          error: "VERIFICATION_REQUIRED",
+          message:
+            "Successful biometric or approved fallback verification is required before casting vote.",
+          code: "ERR_VERIFICATION_REQUIRED",
+        });
+      }
+
+      const issued = await BallotBoxService.issueUnlinkableVotingToken({
+        userId: req.user.id,
         electionId,
-        candidateId,
-        faceVerificationId: faceVerificationId || req.headers["x-verification-id"],
+        auth,
+        consumeWebAuthnAssertion: WebAuthnService.consumeVerifiedAssertionAtomic,
+      });
+
+      const election = Database.getElections().find((e) => e.id === electionId);
+      await Database.addAuditLog(
+        req.user.id,
+        req.user.email,
+        `Voter participation recorded and unlinkable voting token issued for election "${election?.title || electionId}"`,
+        ip,
+        userAgent,
+      );
+
+      // Dispatch ONLY participation confirmation — NEVER ballotId or candidate choice
+      const confirmationEmail = getVoteConfirmationEmail(
+        req.user.fullName,
+        election?.title || "VoTex Election",
+        issued.participationCode,
+      );
+      void logDispatch(
+        "Email",
+        req.user.email,
+        confirmationEmail.subject,
+        confirmationEmail.text,
+      );
+      if (req.user.mobile) {
+        void logDispatch(
+          "SMS",
+          req.user.mobile,
+          "Election Participation Confirmed",
+          `VoTex Alert: Your participation reference ${issued.participationCode} has been recorded. Ballot secrecy is strictly protected.`,
+        );
+      }
+
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Pragma", "no-cache");
+      return res.status(200).json({
+        success: true,
+        ...issued,
+      });
+    } catch (error: any) {
+      const status = typeof error?.status === "number" ? error.status : 500;
+      return res.status(status).json({
+        success: false,
+        error: error?.code || "VOTING_TOKEN_ERROR",
+        code: error?.code || "VOTING_TOKEN_ERROR",
+        message:
+          status >= 500
+            ? "Unable to issue anonymous voting credential."
+            : error?.message || "Authorization failed.",
+      });
+    }
+  },
+);
+
+// ------------------------------------------------------------------
+// STAGE C — PHASE 2 (UNAUTHENTICATED — ZERO IDENTITY):
+// Accepts ONLY { electionId, votingToken, candidateId }.
+// Does NOT read JWT, cookies, userId, email, IP, or User-Agent.
+// ------------------------------------------------------------------
+app.post("/api/ballots/cast", async (req: any, res) => {
+  try {
+    const { electionId, votingToken, candidateId } = req.body || {};
+    const cast = await BallotBoxService.castAnonymousBallot({
+      electionId,
+      votingToken,
+      candidateId,
+    });
+
+    // Emit aggregate election turnout ONLY — NEVER candidate choice, ballotId, or voterId
+    if (io) {
+      io.emit("vote_cast", {
+        electionId: cast.electionId,
+        totalVotes: cast.totalParticipations,
       });
     }
 
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(200).json({
+      success: true,
+      message: "Your anonymous ballot was sealed and recorded securely.",
+      ballotCommitHash: cast.ballotCommitHash,
+      electionId: cast.electionId,
+      submittedBucket: cast.submittedBucket,
+    });
+  } catch (error: any) {
+    const status = typeof error?.status === "number" ? error.status : 500;
+    return res.status(status).json({
+      success: false,
+      error: error?.code || "BALLOT_CAST_ERROR",
+      code: error?.code || "BALLOT_CAST_ERROR",
+      message:
+        status >= 500
+          ? "Failed to record sealed ballot securely."
+          : error?.message || "Invalid ballot submission.",
+    });
+  }
+});
+
+// ------------------------------------------------------------------
+// STAGE C — PUBLIC ANONYMIZED BULLETIN BOARD (Inclusion Proof Only)
+// Exposes ONLY ballotCommitHash + coarse submittedBucket (ZERO choice/voter).
+// ------------------------------------------------------------------
+app.get("/api/elections/:id/bulletin-board", async (req, res) => {
+  try {
+    const electionId = req.params.id;
+    const election = Database.getElections().find((e) => e.id === electionId);
+    if (!election) {
+      return res.status(404).json({ error: "Election not found" });
+    }
+    const ballots = await Database.getAnonymousBallots(electionId);
+    const sorted = [...ballots]
+      .map((b) => ({
+        ballotCommitHash: b.ballotCommitHash,
+        submittedBucket: b.submittedBucket,
+        schemaVersion: b.schemaVersion,
+      }))
+      .sort((a, b) => a.ballotCommitHash.localeCompare(b.ballotCommitHash));
+
+    return res.json({
+      electionId,
+      electionTitle: election.title,
+      totalSealedBallots: sorted.length,
+      entries: sorted,
+    });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// ------------------------------------------------------------------
+// STAGE C — PHASE 3: Official Post-Close Sealed Tally Ceremony
+// Refuses to run while election is Active/Draft; verifies every ballot
+// HMAC + AEAD tag before decrypting and publishing verifiable counts.
+// ------------------------------------------------------------------
+app.post(
+  "/api/admin/elections/:id/tally",
+  authenticateToken,
+  requireRoles("Super Administrator", "Administrator", "Election Officer"),
+  async (req: any, res) => {
+    try {
+      const tally = await BallotBoxService.executeSealedTally({
+        electionId: req.params.id,
+        officerId: req.user.id,
+      });
+      await Database.addAuditLog(
+        req.user.id,
+        req.user.email,
+        `Official sealed tally executed for election "${req.params.id}" (valid=${tally.totalValidBallots}, invalid=${tally.totalInvalidBallots}, verified=${tally.integrityVerified})`,
+        req.ip || "127.0.0.1",
+        req.headers["user-agent"] || "Admin",
+      );
+      return res.status(200).json({ success: true, tally });
+    } catch (error: any) {
+      const status = typeof error?.status === "number" ? error.status : 500;
+      return res.status(status).json({
+        success: false,
+        error: error?.code || "TALLY_ERROR",
+        message: error?.message || "Failed to execute official election tally.",
+      });
+    }
+  },
+);
+
+// ------------------------------------------------------------------
+// Transitional Compatibility Wrapper (`POST /api/vote`):
+// Delegates strictly to the Stage C unlinkable pipeline (atomic auth
+// consumption -> voter_participations -> anonymous_ballots).
+// Writes ZERO plaintext candidateId, ZERO voter hash on ballots,
+// ZERO ballotId in dispatch_logs/emails, and NEVER updates live tallies.
+// ------------------------------------------------------------------
+app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
+  try {
+    const { electionId, candidateId } = req.body || {};
+    const ip = req.ip || req.socket?.remoteAddress || "127.0.0.1";
+    const userAgent = req.headers["user-agent"] || "Mozilla/5.0";
+
     if (!electionId || !candidateId) {
-      Database.addAuditLog(
+      await Database.addAuditLog(
         req.user.id,
         req.user.email,
         "Voting rejected: election or candidate selection missing",
@@ -2365,19 +2801,9 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
       });
     }
 
-    currentStage = "ELECTION_LOOKUP";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=ELECTION_LOOKUP");
     const elections = Database.getElections();
     const election = elections.find((e) => e.id === electionId);
-
     if (!election) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected: election "${electionId}" was not found`,
-        ip,
-        userAgent,
-      );
       return res.status(404).json({
         success: false,
         error: "ELECTION_NOT_FOUND",
@@ -2385,15 +2811,7 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
         code: "ERR_ELECTION_NOT_FOUND",
       });
     }
-
     if (election.status !== "Active") {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": election closed or inactive`,
-        ip,
-        userAgent,
-      );
       return res.status(400).json({
         success: false,
         error: "ELECTION_INACTIVE",
@@ -2402,8 +2820,6 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
       });
     }
 
-    currentStage = "CANDIDATE_LOOKUP";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=CANDIDATE_LOOKUP");
     const candidates = Database.getCandidates();
     const candidate = candidates.find(
       (c) => c.id === candidateId && c.electionId === electionId,
@@ -2412,15 +2828,7 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
       candidate &&
       (candidate.status === "Approved" || candidate.status === "Verified") &&
       candidate.isVisible !== false;
-
     if (!candidate || !isApprovedAndVisible) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": candidate not approved or not visible for election`,
-        ip,
-        userAgent,
-      );
       return res.status(400).json({
         success: false,
         error: "CANDIDATE_INELIGIBLE",
@@ -2429,49 +2837,40 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
       });
     }
 
-    currentStage = "VOTER_LOOKUP";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VOTER_LOOKUP");
-    if (req.user.role === "Voter") {
-      const accessState = getUserAccessState(req.user);
-      const isVerifiedReady =
-        accessState.isApproved &&
-        accessState.isVerified &&
-        accessState.isProfileComplete;
-      if (!isVerifiedReady) {
-        Database.addAuditLog(
-          req.user.id,
-          req.user.email,
-          "Voting rejected: profile verification incomplete",
-          ip,
-          userAgent,
-        );
-        return res.status(403).json({
-          success: false,
-          error: "VERIFICATION_INCOMPLETE",
-          message:
-            "Profile verification incomplete. You cannot vote until the profile is approved and all security checks are completed.",
-          code: "ERR_VERIFICATION_INCOMPLETE",
-        });
-      }
+    if (req.user.isSuspended) {
+      return res.status(403).json({
+        success: false,
+        error: "ACCOUNT_SUSPENDED",
+        message: "Suspended accounts are not eligible to cast ballots.",
+        code: "ERR_ACCOUNT_SUSPENDED",
+      });
+    }
+    if (!["Voter", "Candidate"].includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        error: "ROLE_NOT_ELIGIBLE_TO_VOTE",
+        message: "Administrative staff accounts cannot cast ballots.",
+        code: "ERR_ROLE_INELIGIBLE",
+      });
     }
 
-    currentStage = "VERIFICATION_LOOKUP";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VERIFICATION_LOOKUP");
-    currentStage = "VERIFICATION_OWNERSHIP";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VERIFICATION_OWNERSHIP");
-    currentStage = "VERIFICATION_EXPIRY";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VERIFICATION_EXPIRY");
-    currentStage = "VERIFICATION_STATUS";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VERIFICATION_STATUS");
+    const accessState = getUserAccessState(req.user);
+    if (
+      !accessState.isApproved ||
+      !accessState.isVerified ||
+      !accessState.isProfileComplete
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: "VERIFICATION_INCOMPLETE",
+        message:
+          "Profile verification incomplete. You cannot vote until the profile is approved and all security checks are completed.",
+        code: "ERR_VERIFICATION_INCOMPLETE",
+      });
+    }
 
-    if (!req.faceVerification?.id) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": face verification missing`,
-        ip,
-        userAgent,
-      );
+    const auth = resolveVerificationAuthFromRequest(req);
+    if (!auth) {
       return res.status(403).json({
         success: false,
         error: "VERIFICATION_REQUIRED",
@@ -2480,238 +2879,107 @@ app.post("/api/vote", authenticateToken, verifyFace, async (req: any, res) => {
       });
     }
 
-    currentStage = "BIOMETRIC_VALIDATION";
-    if (process.env.NODE_ENV !== "production") {
-      console.log("[FACE/VOTE DEBUG] stage=BIOMETRIC_VALIDATION");
-      console.log(
-        "[FACE/VOTE DEBUG] registered face available:",
-        Boolean(FaceVerificationService.getTemplate(req.user.id)),
-      );
-      console.log("[FACE/VOTE DEBUG] live face available:", Boolean(req.faceVerification));
-    }
-
-    currentStage = "ELIGIBILITY";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=ELIGIBILITY");
-    const now = new Date();
-    const start = toDate(election.startDate) || new Date(0);
-    const end = toDate(election.endDate) || new Date(8640000000000000);
-    if (now < start) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": voting window has not opened`,
-        ip,
-        userAgent,
-      );
-      return res.status(400).json({
-        success: false,
-        error: "WINDOW_NOT_OPEN",
-        message: "Voting window for this election campaign has not opened yet.",
-        code: "ERR_WINDOW_NOT_OPEN",
-      });
-    }
-    if (now > end) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": voting window has closed`,
-        ip,
-        userAgent,
-      );
-      return res.status(400).json({
-        success: false,
-        error: "WINDOW_CLOSED",
-        message: "Voting window for this election campaign has closed.",
-        code: "ERR_WINDOW_CLOSED",
-      });
-    }
-
-    currentStage = "DUPLICATE_VOTE_CHECK";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=DUPLICATE_VOTE_CHECK");
-    const keyToHash = `${req.user.id}_${electionId}`;
-    const voterHash = crypto
-      .createHash("sha256")
-      .update(keyToHash)
-      .digest("hex");
-
-    const votes = Database.getVotes();
-    const alreadyVoted = votes.some((v) => v.anonymousVoterHash === voterHash);
-
-    if (alreadyVoted) {
-      Database.addAuditLog(
-        req.user.id,
-        req.user.email,
-        `Voting rejected for election "${election.title}": voter already cast a ballot`,
-        ip,
-        userAgent,
-      );
-      return res.status(409).json({
-        success: false,
-        error: "VOTING_LOCKED",
-        message: "You have already voted in this election.",
-        code: "ALREADY_VOTED",
-      });
-    }
-
-    currentStage = "VOTE_TRANSACTION";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=VOTE_TRANSACTION");
-    const voteId = createId("vote");
-    const voteTime = new Date().toISOString();
-
-    const iv = crypto.randomBytes(16);
-    const voteKey = crypto.scryptSync(ballotEncryptionSecret, "VOTEX-SALT", 32);
-    const cipher = crypto.createCipheriv("aes-256-cbc", voteKey, iv);
-    let encryptedBallotText = cipher.update(candidateId, "utf8", "hex");
-    encryptedBallotText += cipher.final("hex");
-    const fullEncryptedBallot = iv.toString("hex") + ":" + encryptedBallotText;
-
-    const integrityRaw = `${voteId}|${electionId}|${voterHash}|${voteTime}`;
-    const sha256Hash = crypto
-      .createHash("sha256")
-      .update(integrityRaw)
-      .digest("hex");
-
-    const hmac = crypto.createHmac("sha256", voteHmacSecret);
-    hmac.update(sha256Hash);
-    const digitalSignature = hmac.digest("hex");
-
-    const newVote: Vote = {
-      id: voteId,
+    // Phase 1: Atomically reserve participation + consume biometric/fallback auth + mint unlinkable token
+    const issued = await BallotBoxService.issueUnlinkableVotingToken({
+      userId: req.user.id,
       electionId,
+      auth,
+    });
+
+    // Phase 2: Atomically consume unlinkable token + seal anonymous ballot (NO voter linkage!)
+    const cast = await BallotBoxService.castAnonymousBallot({
+      electionId,
+      votingToken: issued.votingToken,
       candidateId,
-      anonymousVoterHash: voterHash,
-      deviceInfo: userAgent.substring(0, 100),
-      timestamp: voteTime,
-      encryptedBallot: fullEncryptedBallot,
-      sha256Hash,
-      digitalSignature,
-    };
-
-    try {
-      const inserted = await Database.insertOne<Vote>("votes", newVote);
-      if (!inserted) {
-        votes.push(newVote);
-        Database.saveVotes(votes);
-      }
-    } catch (err: any) {
-      if (err?.code === 11000 || /E11000|duplicate key/i.test(err?.message || "")) {
-        Database.addAuditLog(
-          req.user.id,
-          req.user.email,
-          `Voting rejected for election "${election.title}": duplicate vote attempt detected`,
-          ip,
-          userAgent,
-        );
-        return res.status(409).json({
-          success: false,
-          error: "VOTING_LOCKED",
-          message: "You have already voted in this election.",
-          code: "ALREADY_VOTED",
-        });
-      }
-      console.error(`[FACE/VOTE ERROR] failedStage=${currentStage}`);
-      console.error(`[FACE/VOTE ERROR] name=${err?.name || "Error"}`);
-      console.error(`[FACE/VOTE ERROR] message=${err?.message || "Unknown DB error"}`);
-      console.error(`[FACE/VOTE ERROR] stack=${err?.stack || ""}`);
-      return res.status(500).json({
-        success: false,
-        error: "DATABASE_ERROR",
-        message: "Failed to record vote securely.",
-        code: "ERR_DATABASE",
-      });
-    }
-
-    if (req.faceVerification?.id) {
-      FaceVerificationService.consume(req.faceVerification.id);
-    }
-
-    currentStage = "RECEIPT_GENERATION";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=RECEIPT_GENERATION");
+    });
 
     if (io) {
-      io.emit("vote_cast", { electionId, candidateId });
+      io.emit("vote_cast", {
+        electionId,
+        totalVotes: cast.totalParticipations,
+      });
     }
 
-    Database.addAuditLog(
+    await Database.addAuditLog(
       req.user.id,
       req.user.email,
-      `Voting allowed and ballot cast successfully for election "${election.title}"`,
+      `Voting participation confirmed for election "${election.title}"`,
       ip,
       userAgent,
     );
 
+    // Dispatch ONLY participationCode — NEVER ballotId or candidateId
     const voteConfirmationEmail = getVoteConfirmationEmail(
       req.user.fullName,
       election.title,
-      newVote.id,
+      issued.participationCode,
     );
-    logDispatch(
+    void logDispatch(
       "Email",
       req.user.email,
       voteConfirmationEmail.subject,
       voteConfirmationEmail.text,
     );
-    logDispatch(
-      "SMS",
-      req.user.mobile,
-      "Vote Casted",
-      `VoTex Alert: Your secure vote ballot ID ${newVote.id.substring(0, 6)}... has been captured successfully on our servers.`,
-    );
+    if (req.user.mobile) {
+      void logDispatch(
+        "SMS",
+        req.user.mobile,
+        "Election Participation Confirmed",
+        `VoTex Alert: Participation reference ${issued.participationCode} has been recorded securely.`,
+      );
+    }
 
-    currentStage = "SUCCESS";
-    if (process.env.NODE_ENV !== "production") console.log("[FACE/VOTE DEBUG] stage=SUCCESS");
-
-    const receiptObj = {
-      id: newVote.id,
-      electionId,
-      candidateId,
-      timestamp: voteTime,
-      sha256Hash,
-      digitalSignature,
-    };
-
+    // Receipt-free confirmation: contains participationCode & ballot commit hash ONLY
+    // (NEVER links voter email/userId to anonymous_ballots.id or plaintext candidateId)
+    res.setHeader("Cache-Control", "no-store");
     return res.status(200).json({
       success: true,
-      message: "Your ballot was received successfully and counted.",
-      ballotReceipt: newVote.id,
-      receipt: receiptObj,
+      message: "Your ballot was sealed and received successfully.",
+      ballotReceipt: issued.participationCode,
+      participationCode: issued.participationCode,
+      receipt: {
+        id: issued.participationCode,
+        electionId,
+        timestamp: cast.submittedBucket,
+        sha256Hash: cast.ballotCommitHash,
+        ballotCommitHash: cast.ballotCommitHash,
+      },
     });
   } catch (error: any) {
-    console.error(`[FACE/VOTE ERROR] failedStage=${currentStage}`);
-    console.error(`[FACE/VOTE ERROR] name=${error?.name || "Error"}`);
-    console.error(`[FACE/VOTE ERROR] message=${error?.message || "Unknown error"}`);
-    console.error(`[FACE/VOTE ERROR] stack=${error?.stack || ""}`);
-
-    return res.status(500).json({
+    const status = typeof error?.status === "number" ? error.status : 500;
+    const code = error?.code || "ERR_INTERNAL_SERVER_ERROR";
+    if (status >= 500) {
+      console.error(`[VOTE ERROR] code=${code} message=${error?.message || "Unknown error"}`);
+    }
+    return res.status(status).json({
       success: false,
-      error: "SERVER_ERROR",
-      message: "An internal server error occurred while processing your vote.",
-      code: "ERR_INTERNAL_SERVER_ERROR",
-      ...(process.env.NODE_ENV !== "production"
-        ? { debugStage: currentStage, debugMessage: error?.message }
-        : {}),
+      error: status === 409 ? "VOTING_LOCKED" : code,
+      message:
+        status >= 500
+          ? "An internal server error occurred while processing your vote."
+          : error?.message || "Vote rejected.",
+      code,
     });
   }
 });
 
-// Check individual user voting eligibility statuses
-app.get("/api/users/voting-status", authenticateToken, (req: any, res) => {
-  const votes = Database.getVotes();
+// Check individual user voting eligibility statuses (authoritative participation check)
+app.get("/api/users/voting-status", authenticateToken, async (req: any, res) => {
   const elections = Database.getElections();
 
-  const statuses = elections.map((e) => {
-    const keyToHash = `${req.user.id}_${e.id}`;
-    const voterHash = crypto
-      .createHash("sha256")
-      .update(keyToHash)
-      .digest("hex");
-    const voted = votes.some((v) => v.anonymousVoterHash === voterHash);
-    return {
-      electionId: e.id,
-      voted,
-      eligible: e.status === "Active",
-    };
-  });
+  const statuses = await Promise.all(
+    elections.map(async (e) => {
+      const voted = await BallotBoxService.hasVoterParticipated(
+        req.user.id,
+        e.id,
+      );
+      return {
+        electionId: e.id,
+        voted,
+        eligible: e.status === "Active",
+      };
+    }),
+  );
 
   res.json({ statuses });
 });
@@ -2742,7 +3010,7 @@ app.get(
       const u = users[i];
       if (u.role === "Voter") {
         registeredVoters++;
-        if (u.faceImage) verifiedVoters++;
+        if (u.isVerified && u.isApproved && !u.isSuspended) verifiedVoters++;
         if (u.gender === "Male") maleCount++;
         else if (u.gender === "Female") femaleCount++;
         else if (u.gender) otherGenderCount++;
@@ -2752,7 +3020,8 @@ app.get(
     }
 
     const totalCandidates = candidates.length;
-    const totalVotes = votes.length;
+    const anonymousBallots = Database.getAnonymousBallotsSync();
+    const totalVotes = anonymousBallots.length + votes.length;
 
     // Compute Turnout %
     const turnoutPercent =
@@ -2760,29 +3029,23 @@ app.get(
         ? parseFloat(((totalVotes / registeredVoters) * 100).toFixed(1))
         : 0;
 
-    // Pre-index elections and vote counts for O(1) lookups
+    // Pre-index elections for O(1) lookups
     const electionMap = new Map<string, Election>();
     for (let i = 0; i < elections.length; i++) {
       electionMap.set(elections[i].id, elections[i]);
     }
 
-    const voteCountMap = new Map<string, number>();
-    for (let i = 0; i < votes.length; i++) {
-      const cId = votes[i].candidateId;
-      if (cId) {
-        voteCountMap.set(cId, (voteCountMap.get(cId) || 0) + 1);
-      }
-    }
-
+    // Ballot secrecy: NEVER expose live per-candidate counts for active/unpublished elections
     const candidateVotes = candidates.map((c) => {
       const election = electionMap.get(c.electionId);
-      const count = voteCountMap.get(c.id) || 0;
+      const published = Boolean(election && canExposePublishedResults(election));
       return {
         id: c.id,
         name: c.name,
         party: c.party,
         electionTitle: election ? election.title : "N/A",
-        votesCount: count,
+        votesCount: published ? (c.voteCount || 0) : null,
+        talliesSealed: !published,
       };
     });
 
@@ -2840,9 +3103,10 @@ app.get(
   "/api/admin/votes/telemetry",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator", "Election Officer"),
-  (req: any, res: any) => {
+  async (req: any, res: any) => {
     try {
       const votes = Database.getVotes();
+      const anonymousBallots = await Database.getAnonymousBallots();
       const candidates = Database.getCandidates();
       const elections = Database.getElections();
       const users = Database.getUsers();
@@ -2850,69 +3114,81 @@ app.get(
 
       const registeredVoters =
         users.filter((u) => u.role === "Voter").length || 1;
-      const totalVotes = votes.length;
+      const totalVotes = anonymousBallots.length + votes.length;
       const turnoutPercent = parseFloat(
         ((totalVotes / registeredVoters) * 100).toFixed(1),
       );
 
-      // Per-election tallies
-      const electionTallies = elections.map((e) => {
-        const elCandidates = candidates.filter((c) => c.electionId === e.id);
-        const elVotes = votes.filter((v) => v.electionId === e.id);
-        const totalElVotes = elVotes.length;
+      // Per-election tallies — strictly SEALED until election closes and results publish
+      const electionTallies = await Promise.all(
+        elections.map(async (e) => {
+          const elCandidates = candidates.filter((c) => c.electionId === e.id);
+          const elAnonBallots = anonymousBallots.filter(
+            (b) => b.electionId === e.id,
+          );
+          const elLegacyVotes = votes.filter((v) => v.electionId === e.id);
+          const totalElVotes = elAnonBallots.length + elLegacyVotes.length;
+          const published = canExposePublishedResults(e);
+          const officialTally = published
+            ? await Database.getElectionTally(e.id)
+            : null;
 
-        const candidatesWithCount = elCandidates
-          .map((c: any) => {
-            const cVotes = elVotes.filter((v) => v.candidateId === c.id).length;
-            const share =
-              totalElVotes > 0
-                ? parseFloat(((cVotes / totalElVotes) * 100).toFixed(1))
-                : 0;
-            const partyObj = parties.find(
-              (p: any) => p.name === c.party || p.code === c.party,
-            );
-            return {
-              id: c.id,
-              name: c.name,
-              party: c.party,
-              partySymbol: partyObj?.logoUrl || c.photoUrl || "",
-              photoUrl: c.photoUrl,
-              voteCount: cVotes,
-              percentage: share,
-              position: c.position || "Candidate",
-            };
-          })
-          .sort((a, b) => b.voteCount - a.voteCount);
+          const candidatesWithCount = elCandidates
+            .map((c: any) => {
+              const cVotes = published
+                ? (officialTally?.countsByCandidate?.[c.id] ??
+                  elLegacyVotes.filter((v) => v.candidateId === c.id).length)
+                : null;
+              const share =
+                published && totalElVotes > 0 && cVotes !== null
+                  ? parseFloat(((cVotes / totalElVotes) * 100).toFixed(1))
+                  : null;
+              const partyObj = parties.find(
+                (p: any) => p.name === c.party || p.code === c.party,
+              );
+              return {
+                id: c.id,
+                name: c.name,
+                party: c.party,
+                partySymbol: partyObj?.logoUrl || c.photoUrl || "",
+                photoUrl: c.photoUrl,
+                voteCount: cVotes,
+                percentage: share,
+                talliesSealed: !published,
+                position: c.position || "Candidate",
+              };
+            })
+            .sort((a, b) => (b.voteCount ?? -1) - (a.voteCount ?? -1));
 
-        return {
-          id: e.id,
-          title: e.title,
-          status: e.status,
-          totalVotes: totalElVotes,
-          candidates: candidatesWithCount,
-          leadingCandidate: candidatesWithCount[0] || null,
-        };
-      });
-
-      // Recent cast ballots audit log
-      const recentVotes = [...votes]
-        .sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""))
-        .slice(0, 35)
-        .map((v: any, index) => {
-          const candidate = candidates.find((c) => c.id === v.candidateId);
-          const election = elections.find((e) => e.id === v.electionId);
           return {
-            id: v.id || `VOTE-${index + 1}`,
-            receiptHash:
-              v.receiptHash ||
-              v.anonymousVoterHash ||
-              `0x${crypto.randomBytes(8).toString("hex")}`,
+            id: e.id,
+            title: e.title,
+            status: e.status,
+            totalVotes: totalElVotes,
+            talliesSealed: !published,
+            candidates: candidatesWithCount,
+            leadingCandidate: published ? candidatesWithCount[0] || null : null,
+          };
+        }),
+      );
+
+      // Anonymized sealed ballot telemetry (coarse bucket + commit hash ONLY — no ballotId/choice/voter)
+      const recentVotes = [...anonymousBallots]
+        .sort((a, b) =>
+          (b.submittedBucket || "").localeCompare(a.submittedBucket || ""),
+        )
+        .slice(0, 35)
+        .map((b, index) => {
+          const election = elections.find((e) => e.id === b.electionId);
+          return {
+            id: `SEALED-${index + 1}`,
+            receiptHash: b.ballotCommitHash,
             electionTitle: election?.title || "National Assembly Election",
-            candidateName: candidate?.name || "Verified Nominee",
-            candidateParty: candidate?.party || "Independent",
-            timestamp: v.timestamp || new Date().toISOString(),
-            status: "Verified & Sealed",
-            district: v.district || "Kathmandu",
+            candidateName: "Encrypted Ballot (Sealed)",
+            candidateParty: "Protected by Ballot Secrecy",
+            timestamp: b.submittedBucket,
+            status: b.integrityHmac ? "Verified & Sealed" : "Unverified",
+            district: "Anonymized",
           };
         });
 
@@ -3190,7 +3466,15 @@ app.get("/api/newsletter/status", (req, res) => {
     subscribed: status === "Active",
     email,
     status,
-    subscriber: subscriber || null,
+    subscriber: subscriber
+      ? {
+          id: subscriber.id,
+          email: subscriber.email,
+          status: subscriber.status,
+          subscribedAt: subscriber.subscribedAt,
+          verified: subscriber.verified,
+        }
+      : null,
   });
 });
 
@@ -3262,7 +3546,13 @@ app.post("/api/newsletter/subscribe", (req: any, res) => {
 
     return res.status(existing ? 200 : 201).json({
       success: true,
-      subscriber,
+      subscriber: {
+        id: subscriber.id,
+        email: subscriber.email,
+        status: subscriber.status,
+        subscribedAt: subscriber.subscribedAt,
+        verified: subscriber.verified,
+      },
       message: existing
         ? "Newsletter subscription updated successfully."
         : "Newsletter subscription created successfully.",
@@ -3327,13 +3617,18 @@ const processNewsletterUnsubscribe = (req: any, res: any) => {
 
     if (req.method === "GET") {
       return res.send(
-        `<!doctype html><html><head><meta charset="utf-8"><title>Unsubscribed</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:#020617;color:#e2e8f0;font-family:Inter,system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}main{padding:2rem;border-radius:1rem;background:#0f172a;border:1px solid rgba(34,197,94,.16);max-width:32rem}h1{margin:0 0 .75rem;font-size:1.5rem;color:#34d399}p{margin:0;color:#cbd5e1}</style></head><body><main><h1>Unsubscribed</h1><p>${updatedSubscriber.email} has been removed from VoTex Election Bulletins.</p></main></body></html>`,
+        `<!doctype html><html><head><meta charset="utf-8"><title>Unsubscribed</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0;background:#020617;color:#e2e8f0;font-family:Inter,system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}main{padding:2rem;border-radius:1rem;background:#0f172a;border:1px solid rgba(34,197,94,.16);max-width:32rem}h1{margin:0 0 .75rem;font-size:1.5rem;color:#34d399}p{margin:0;color:#cbd5e1}</style></head><body><main><h1>Unsubscribed</h1><p>${escapeHtml(updatedSubscriber.email)} has been removed from VoTex Election Bulletins.</p></main></body></html>`,
       );
     }
 
     return res.json({
       success: true,
-      subscriber: updatedSubscriber,
+      subscriber: {
+        id: updatedSubscriber.id,
+        email: updatedSubscriber.email,
+        status: updatedSubscriber.status,
+        updatedAt: updatedSubscriber.updatedAt,
+      },
       message: "Newsletter subscription cancelled successfully.",
     });
   } catch (error: any) {
@@ -3688,7 +3983,7 @@ app.post(
   },
 );
 
-// GET /api/admin/team: List administrative workers
+// GET /api/admin/team: List administrative workers (excludes Voters and Candidates)
 app.get(
   "/api/admin/team",
   authenticateToken,
@@ -3696,7 +3991,7 @@ app.get(
   (req, res) => {
     const users = Database.getUsers();
     const team = users
-      .filter((u) => u.role !== "Voter")
+      .filter((u) => (ADMIN_STAFF_ROLES as readonly string[]).includes(u.role))
       .map((u) => ({
         id: u.id,
         fullName: u.fullName,
@@ -3719,16 +4014,37 @@ app.post(
   "/api/admin/team",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator"),
-  (req: any, res) => {
-    const { fullName, email, username, password, mobile, role } = req.body;
+  async (req: any, res) => {
+    const { fullName, email, username, password, mobile, role } = req.body || {};
     if (!fullName || !email || !username || !password || !role) {
       return res.status(400).json({
         error: "Full Name, Email, Username, Password, and Role are required",
       });
     }
 
+    if (!(ADMIN_STAFF_ROLES as readonly string[]).includes(role)) {
+      return res.status(400).json({
+        error: "Invalid administrative role specified.",
+      });
+    }
+
+    if (
+      role === "Super Administrator" &&
+      req.user.role !== "Super Administrator"
+    ) {
+      return res.status(403).json({
+        error: "Only Super Administrators can provision Super Administrator accounts.",
+      });
+    }
+
+    if (String(password).length < 12) {
+      return res.status(400).json({
+        error: "Administrator passwords must be at least 12 characters long.",
+      });
+    }
+
     const users = Database.getUsers();
-    if (users.some((u) => u.email.toLowerCase() === email.toLowerCase())) {
+    if (users.some((u) => u.email.toLowerCase() === String(email).toLowerCase())) {
       return res
         .status(400)
         .json({ error: "An account with this email already exists" });
@@ -3736,7 +4052,7 @@ app.post(
     if (
       users.some(
         (u) =>
-          u.username && u.username.toLowerCase() === username.toLowerCase(),
+          u.username && u.username.toLowerCase() === String(username).toLowerCase(),
       )
     ) {
       return res
@@ -3748,13 +4064,14 @@ app.post(
       id: createId("adm"),
       fullName,
       username,
-      email: email.toLowerCase(),
+      email: String(email).toLowerCase(),
       mobile: mobile || "",
       role,
-      passwordHash: bcrypt.hashSync(password, 10),
+      passwordHash: bcrypt.hashSync(String(password), 12),
       isVerified: true,
       isApproved: true,
       isSuspended: false,
+      tokenVersion: 0,
       nationalID: `ADM_PROV_${crypto.randomBytes(3).toString("hex").toUpperCase()}`,
       createdAt: new Date().toISOString(),
       isProfileComplete: true,
@@ -3766,8 +4083,7 @@ app.post(
       faceImage: "",
     };
 
-    users.push(newAdmin);
-    Database.saveUsers(users);
+    await Database.createUser(newAdmin as any);
 
     const ip =
       (req.headers["x-forwarded-for"] as string) ||
@@ -3781,7 +4097,7 @@ app.post(
       req.headers["user-agent"] || "",
     );
 
-    res.status(201).json({ admin: { id: newAdmin.id, fullName, email, role } });
+    res.status(201).json({ admin: { id: newAdmin.id, fullName, email: newAdmin.email, role } });
   },
 );
 
@@ -3790,7 +4106,7 @@ app.put(
   "/api/admin/team/:id",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator"),
-  (req: any, res) => {
+  async (req: any, res) => {
     const { id } = req.params;
     const {
       fullName,
@@ -3798,12 +4114,15 @@ app.put(
       role,
       isSuspended,
       password,
+      currentPassword,
       twoFactorEnabled,
       profilePicture,
-    } = req.body;
+    } = req.body || {};
 
     const users = Database.getUsers();
-    const admin = users.find((u) => u.id === id && u.role !== "Voter");
+    const admin = users.find(
+      (u) => u.id === id && (ADMIN_STAFF_ROLES as readonly string[]).includes(u.role),
+    );
     if (!admin) {
       return res
         .status(404)
@@ -3816,22 +4135,60 @@ app.put(
     ) {
       return res.status(403).json({
         error:
-          "Only Super Administrators can modify other Super Administrators",
+          "Only Super Administrators can modify Super Administrator accounts",
       });
     }
 
-    if (fullName !== undefined) admin.fullName = fullName;
-    if (mobile !== undefined) admin.mobile = mobile;
-    if (role !== undefined) admin.role = role;
-    if (isSuspended !== undefined) admin.isSuspended = isSuspended;
-    if (twoFactorEnabled !== undefined)
-      admin.twoFactorEnabled = twoFactorEnabled;
-    if (profilePicture !== undefined) admin.profilePicture = profilePicture;
-    if (password) {
-      admin.passwordHash = bcrypt.hashSync(password, 10);
+    if (role !== undefined) {
+      if (!(ADMIN_STAFF_ROLES as readonly string[]).includes(role)) {
+        return res.status(400).json({ error: "Invalid administrative role specified." });
+      }
+      if (
+        role === "Super Administrator" &&
+        req.user.role !== "Super Administrator"
+      ) {
+        return res.status(403).json({
+          error: "Only Super Administrators can promote an account to Super Administrator.",
+        });
+      }
     }
 
-    Database.saveUsers(users);
+    if (password !== undefined && password !== "") {
+      if (id !== req.user.id && req.user.role !== "Super Administrator") {
+        return res.status(403).json({
+          error: "Only Super Administrators can reset another administrator's password.",
+        });
+      }
+      if (id === req.user.id && currentPassword !== undefined) {
+        const validCurrent = bcrypt.compareSync(
+          String(currentPassword),
+          req.user.passwordHash || "",
+        );
+        if (!validCurrent) {
+          return res.status(401).json({ error: "Current password verification failed." });
+        }
+      }
+      if (String(password).length < 12) {
+        return res.status(400).json({
+          error: "Administrator passwords must be at least 12 characters long.",
+        });
+      }
+    }
+
+    const updates: Partial<User> = {};
+    if (fullName !== undefined) updates.fullName = fullName;
+    if (mobile !== undefined) updates.mobile = mobile;
+    if (role !== undefined) updates.role = role;
+    if (isSuspended !== undefined) updates.isSuspended = Boolean(isSuspended);
+    if (twoFactorEnabled !== undefined)
+      updates.twoFactorEnabled = Boolean(twoFactorEnabled);
+    if (profilePicture !== undefined) updates.profilePicture = profilePicture;
+    if (password) {
+      updates.passwordHash = bcrypt.hashSync(String(password), 12);
+      updates.tokenVersion = (admin.tokenVersion || 0) + 1;
+    }
+
+    await Database.updateUser(admin.id, updates);
 
     const ip =
       (req.headers["x-forwarded-for"] as string) ||
@@ -3840,7 +4197,7 @@ app.put(
     Database.addAuditLog(
       req.user.id,
       req.user.email,
-      `Updated team member profile details: ID: ${id}`,
+      `Updated team member profile details: ID: ${id}${password ? " (password rotated)" : ""}`,
       ip,
       req.headers["user-agent"] || "",
     );
@@ -3863,7 +4220,9 @@ app.delete(
     }
 
     const users = Database.getUsers();
-    const index = users.findIndex((u) => u.id === id && u.role !== "Voter");
+    const index = users.findIndex(
+      (u) => u.id === id && (ADMIN_STAFF_ROLES as readonly string[]).includes(u.role),
+    );
     if (index === -1) {
       return res
         .status(404)
@@ -3951,7 +4310,8 @@ app.get(
       }
 
       const profiles = Database.getUserProfiles();
-      const profile = profiles.find((p) => p.userId === id) || null;
+      const rawProfile = profiles.find((p) => p.userId === id) || null;
+      const profile = rawProfile ? toSafeUser(rawProfile) : null;
 
       const docs = Database.getIdentityDocuments();
       const doc = docs.find((d) => d.userId === id) || null;
@@ -4101,24 +4461,30 @@ app.put(
     });
     Database.saveNotifications(notifications);
 
-    res.json({ success: true, voter: user });
+    res.json({ success: true, voter: toSafeUser(user) });
   },
 );
 
-// DELETE /api/voters/:id: Remove voter account permanently
+// DELETE /api/voters/:id: Remove voter account permanently (Voter role ONLY)
 app.delete(
   "/api/voters/:id",
   authenticateToken,
-  requireRoles("Super Administrator", "Administrator", "Election Official"),
+  requireRoles("Super Administrator", "Administrator", "Election Officer"),
   async (req: any, res) => {
     const { id } = req.params;
+    const deleteReason = String(req.body?.reason || req.query?.reason || "").trim();
     const users = Database.getUsers();
-    const userIndex = users.findIndex((u) => u.id === id);
-    if (userIndex === -1) {
+    const voter = users.find((u) => u.id === id);
+    if (!voter) {
       return res.status(404).json({ error: "Voter account not found" });
     }
+    if (voter.role !== "Voter") {
+      return res.status(403).json({
+        error: "FORBIDDEN_TARGET_ROLE",
+        message: "Only Voter accounts can be removed through the voter endpoint.",
+      });
+    }
 
-    const voter = users[userIndex];
     await Database.deleteUser(id);
 
     const ip =
@@ -4128,7 +4494,7 @@ app.delete(
     Database.addAuditLog(
       req.user.id,
       req.user.email,
-      `Permanently deleted voter account: ${voter.fullName} (${voter.email})`,
+      `Permanently deleted voter account: ${voter.fullName} (${voter.email})${deleteReason ? ` — Reason: ${deleteReason}` : ""}`,
       ip,
       req.headers["user-agent"] || "",
     );
@@ -4283,7 +4649,7 @@ app.post("/api/voters/resubmit", authenticateToken, (req: any, res) => {
     res.json({
       success: true,
       message: "Profile correction resubmitted successfully.",
-      user,
+      user: toSafeUser(user),
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -4349,7 +4715,7 @@ app.post("/api/profile/reset", authenticateToken, (req: any, res) => {
       success: true,
       message:
         "Onboarding successfully reset. Please reload page and start fresh.",
-      user,
+      user: toSafeUser(user),
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
@@ -4387,15 +4753,21 @@ app.put("/api/voter/profile", authenticateToken, (req: any, res) => {
 
     if (newPassword) {
       if (!currentPassword) {
-        return res.status(450).json({
+        return res.status(400).json({
           error: "Current password is required to change key credentials",
+        });
+      }
+      if (String(newPassword).length < 12) {
+        return res.status(400).json({
+          error: "New password must be at least 12 characters long",
         });
       }
       const isMatch = bcrypt.compareSync(currentPassword, user.passwordHash);
       if (!isMatch) {
         return res.status(401).json({ error: "Incorrect current credentials" });
       }
-      user.passwordHash = bcrypt.hashSync(newPassword, 10);
+      user.passwordHash = bcrypt.hashSync(String(newPassword), 12);
+      user.tokenVersion = (user.tokenVersion || 0) + 1;
     }
 
     // If already verified/approved, they cannot change their personal registry details
@@ -4577,8 +4949,8 @@ app.get("/api/results/published-details", (req, res) => {
   }
 });
 
-// GET /api/elections/:id/results - dynamic result compilation
-app.get("/api/elections/:id/results", (req, res) => {
+// GET /api/elections/:id/results - verified post-close sealed tally compilation
+app.get("/api/elections/:id/results", async (req, res) => {
   const { id } = req.params;
   const elections = Database.getElections();
   const election = elections.find((e) => e.id === id);
@@ -4595,16 +4967,23 @@ app.get("/api/elections/:id/results", (req, res) => {
     });
   }
 
-  const votes = Database.getVotes().filter((v) => v.electionId === id);
+  let tally = await Database.getElectionTally(id);
+  if (!tally) {
+    tally = await BallotBoxService.executeSealedTally({
+      electionId: id,
+      officerId: "system_published_tally",
+    });
+  }
+
   const candidates = Database.getCandidates().filter(
     (c) => c.electionId === id,
   );
 
-  // Map votes per candidate
+  // Map cryptographically verified counts per candidate
   const tallies = candidates.map((c) => {
-    const count = votes.filter((v) => v.candidateId === c.id).length;
+    const count = tally!.countsByCandidate[c.id] || 0;
     return {
-      candidate: c,
+      candidate: toPublicCandidate(c, { includePublishedVoteCount: true }),
       votesCount: count,
     };
   });
@@ -4620,7 +4999,7 @@ app.get("/api/elections/:id/results", (req, res) => {
 
   const users = Database.getUsers();
   const totalRegisteredVoters = users.filter((u) => u.role === "Voter").length;
-  const totalVotesCast = votes.length;
+  const totalVotesCast = tally.totalValidBallots;
   const turnoutPercent =
     totalRegisteredVoters > 0
       ? parseFloat(((totalVotesCast / totalRegisteredVoters) * 100).toFixed(1))
@@ -4632,25 +5011,28 @@ app.get("/api/elections/:id/results", (req, res) => {
     electionStatus: election.status,
     totalVotesCast,
     turnoutPercent,
+    integrityVerified: tally.integrityVerified,
+    tallyDigest: tally.tallyDigest,
     winner,
     tallies,
   });
 });
 
-// GET /api/system/config: Retrieve current setup
+// GET /api/system/config: Retrieve current setup without exposing secret material
 app.get(
   "/api/system/config",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator"),
   (req, res) => {
     const config = Database.getConfig();
+    const { smtpPass: _sp, twilioToken: _tt, ...safeConfig } = config;
     res.json({
       config: {
-        ...config,
-        smtpPass: config.smtpPass ? "••••••••••••••••" : "",
-        twilioToken: config.twilioToken
-          ? "••••••••••••••••••••••••••••••••"
-          : "",
+        ...safeConfig,
+        hasSmtpPass: Boolean(config.smtpPass),
+        hasTwilioToken: Boolean(config.twilioToken),
+        smtpPass: "",
+        twilioToken: "",
       },
       envStatus: {
         mongodbUriSet: !!process.env.MONGODB_URI,
@@ -4684,12 +5066,12 @@ app.get(
   },
 );
 
-// POST /api/system/config: Save custom setup
+// POST /api/system/config: Save custom setup without returning raw secrets
 app.post(
   "/api/system/config",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator"),
-  (req, res) => {
+  async (req, res) => {
     try {
       const {
         smtpHost,
@@ -4699,21 +5081,30 @@ app.post(
         twilioSid,
         twilioToken,
         twilioFrom,
-      } = req.body;
-      const config = Database.getConfig();
+      } = req.body || {};
+      const config = { ...Database.getConfig() };
+      const isBulletMask = (val: unknown) =>
+        typeof val === "string" && /^•+$/.test(val.trim());
 
-      if (smtpHost) config.smtpHost = smtpHost;
-      if (smtpPort) config.smtpPort = parseInt(smtpPort) || 587;
-      if (smtpUser) config.smtpUser = smtpUser;
-      if (smtpPass && smtpPass !== "••••••••••••••••")
-        config.smtpPass = smtpPass;
-      if (twilioSid) config.twilioSid = twilioSid;
-      if (twilioToken && twilioToken !== "••••••••••••••••••••••••••••••••")
-        config.twilioToken = twilioToken;
-      if (twilioFrom) config.twilioFrom = twilioFrom;
+      if (smtpHost) config.smtpHost = String(smtpHost).trim();
+      if (smtpPort) config.smtpPort = parseInt(String(smtpPort), 10) || 587;
+      if (smtpUser) config.smtpUser = String(smtpUser).trim();
+      if (smtpPass && !isBulletMask(smtpPass)) config.smtpPass = String(smtpPass);
+      if (twilioSid) config.twilioSid = String(twilioSid).trim();
+      if (twilioToken && !isBulletMask(twilioToken))
+        config.twilioToken = String(twilioToken);
+      if (twilioFrom) config.twilioFrom = String(twilioFrom).trim();
 
-      Database.saveConfig(config);
-      res.json({ success: true, config });
+      await Database.saveConfig(config);
+      const { smtpPass: _sp, twilioToken: _tt, ...safeConfig } = config;
+      res.json({
+        success: true,
+        config: {
+          ...safeConfig,
+          hasSmtpPass: Boolean(config.smtpPass),
+          hasTwilioToken: Boolean(config.twilioToken),
+        },
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -5020,16 +5411,30 @@ app.post(
   },
 );
 
-// POST /api/secops/integrity-check: Validate SHA-256 ballot tags and signatures
+// POST /api/secops/integrity-check: Cryptographically validate anonymous ballots, HMACs, AEAD tags & commitments
 app.post(
   "/api/secops/integrity-check",
   authenticateToken,
   requireRoles("Super Administrator", "Administrator"),
-  (req: any, res) => {
+  async (req: any, res) => {
     try {
-      const auditReport = Database.runIntegrityAuditAndValidate();
+      const legacyReport = Database.runIntegrityAuditAndValidate();
+      const ballotReport = await BallotBoxService.verifySystemBallotIntegrity();
+      const combinedStatus =
+        ballotReport.status === "invalid" || legacyReport.status === "invalid"
+          ? "invalid"
+          : ballotReport.status === "warning" || legacyReport.status === "warning"
+            ? "warning"
+            : "valid";
+      const auditReport = {
+        status: combinedStatus,
+        checks: [...ballotReport.checks, ...legacyReport.checks],
+        totalAnonymousBallots: ballotReport.totalAnonymousBallots,
+        invalidBallots: ballotReport.invalidBallots,
+        duplicateParticipations: ballotReport.duplicateParticipations,
+      };
       Database.addTimelineEvent(
-        `Integrity audit run complete. Results: ${auditReport.status.toUpperCase()}`,
+        `Cryptographic integrity audit complete. Results: ${auditReport.status.toUpperCase()}`,
         auditReport.status === "valid" ? "success" : "alert",
         "Key Vault",
       );
@@ -5120,7 +5525,41 @@ async function listenWithFallback(
 
 async function startServer() {
   const httpServer = http.createServer(app);
-  io = new SocketServer(httpServer, { cors: { origin: "*" } });
+  io = new SocketServer(httpServer, {
+    cors: {
+      origin: isProduction
+        ? allowedOrigins
+        : (origin, cb) => {
+            if (!origin || allowedOrigins.includes(origin)) return cb(null, true);
+            try {
+              const u = new URL(origin);
+              if (u.hostname === "localhost" || u.hostname === "127.0.0.1") {
+                return cb(null, true);
+              }
+            } catch {
+              // reject malformed origins
+            }
+            return cb(new Error("Socket.IO origin not allowed"));
+          },
+      credentials: true,
+    },
+  });
+
+  // Require valid JWT for Socket.IO connections
+  io.use((socket, next) => {
+    const authToken =
+      (socket.handshake.auth?.token as string) ||
+      String(socket.handshake.headers?.authorization || "").replace(/^Bearer\s+/i, "");
+    if (!authToken) {
+      return next(new Error("Authentication required for real-time telemetry."));
+    }
+    const payload = Database.verifyToken(authToken);
+    if (!payload) {
+      return next(new Error("Invalid or expired authentication token."));
+    }
+    (socket as any).user = payload;
+    next();
+  });
 
   io.on("connection", (socket) => {
     console.log(`Socket.IO client connected: ${socket.id}`);
@@ -5130,8 +5569,15 @@ async function startServer() {
   });
 
   // Do not accept traffic until the authoritative database is available.
-  await Database.initializeMongo();
-  console.log("MongoDB initialization sequence succeeded!");
+  const databaseReady = await Database.initializeMongo();
+  if (!databaseReady && isProduction) {
+    throw new Error("MongoDB is unavailable; production server startup aborted.");
+  }
+  console.log(
+    databaseReady
+      ? "MongoDB initialization sequence succeeded."
+      : "MongoDB unavailable; continuing with development fallback data.",
+  );
 
   const listeningPort = await resolveAvailablePort(PORT, "0.0.0.0");
   if (listeningPort !== PORT) {
@@ -5140,7 +5586,13 @@ async function startServer() {
     );
   }
 
+  // Ensure unknown /api/* routes return JSON 404 rather than falling through to SPA HTML
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "API endpoint not found." });
+  });
+
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const viteHmr =
       process.env.VITE_DISABLE_HMR === "true"
         ? false
@@ -5178,16 +5630,89 @@ async function startServer() {
       },
       appType: "spa",
     });
+    // Cache static SHA-256-pinned biometric model shards in dev so repeated verification tests stay fast
+    app.use("/models", (_req, res, next) => {
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      next();
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve("./dist");
     console.log(`Serving static files from production directory: ${distPath}`);
-    app.use(express.static(distPath));
-    app.get("*all", (req, res) => {
+
+    // Serve pre-compressed Brotli (.br) / Gzip (.gz) build assets generated by Vite
+    const compressibleMimeTypes: Record<string, string> = {
+      ".js": "application/javascript; charset=utf-8",
+      ".css": "text/css; charset=utf-8",
+      ".svg": "image/svg+xml",
+      ".json": "application/json; charset=utf-8",
+    };
+
+    app.use("/assets", (req, res, next) => {
+      if (req.method !== "GET" && req.method !== "HEAD") return next();
+      const ext = path.extname(req.path).toLowerCase();
+      const contentType = compressibleMimeTypes[ext];
+      if (!contentType) return next();
+
+      const acceptEncoding = String(req.headers["accept-encoding"] || "");
+      const relAssetPath = req.path.replace(/^\/+/, "");
+      const resolvedBase = path.resolve(distPath, "assets");
+      const resolvedTarget = path.resolve(resolvedBase, relAssetPath);
+      if (!resolvedTarget.startsWith(resolvedBase + path.sep)) {
+        return next();
+      }
+
+      if (acceptEncoding.includes("br") && fs.existsSync(`${resolvedTarget}.br`)) {
+        req.url = `${req.url}.br`;
+        res.setHeader("Content-Encoding", "br");
+        res.setHeader("Content-Type", contentType);
+        res.setHeader("Vary", "Accept-Encoding");
+      } else if (
+        acceptEncoding.includes("gzip") &&
+        fs.existsSync(`${resolvedTarget}.gz`)
+      ) {
+        req.url = `${req.url}.gz`;
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Type", contentType);
+        res.setHeader("Vary", "Accept-Encoding");
+      }
+      next();
+    });
+
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, "/");
+          if (normalized.includes("/assets/")) {
+            res.setHeader(
+              "Cache-Control",
+              "public, max-age=31536000, immutable",
+            );
+          } else if (normalized.includes("/models/")) {
+            res.setHeader(
+              "Cache-Control",
+              "public, max-age=2592000, immutable",
+            );
+          } else if (
+            normalized.endsWith("/index.html") ||
+            normalized.endsWith("/sw.js") ||
+            normalized.endsWith("/registerSW.js") ||
+            normalized.endsWith("/manifest.webmanifest")
+          ) {
+            res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+          }
+        },
+      }),
+    );
+
+    app.get("*all", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
     // Fallback in case of router variants
-    app.get("*", (req, res) => {
+    app.get("*", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }
@@ -5202,4 +5727,6 @@ async function startServer() {
   console.log(`VoTex Server active and listening on port ${listeningPort}`);
 }
 
-startServer();
+if (process.env.VITEST !== "true") {
+  startServer();
+}

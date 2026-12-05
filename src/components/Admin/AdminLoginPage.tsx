@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import { motion } from "motion/react";
 import {
   ArrowRight,
   Eye,
@@ -16,6 +15,7 @@ interface AdminLoginPageProps {
   setCurrentPath: (path: string) => void;
   theme: ThemeMode;
   setTheme: (theme: ThemeMode) => void;
+  onAdminAuthenticated?: (token: string, user: any) => void;
 }
 
 export default function AdminLoginPage({
@@ -23,6 +23,7 @@ export default function AdminLoginPage({
   setCurrentPath,
   theme,
   setTheme,
+  onAdminAuthenticated,
 }: AdminLoginPageProps) {
   const [adminLoginForm, setAdminLoginForm] = useState({
     usernameOrEmail: "",
@@ -58,7 +59,7 @@ export default function AdminLoginPage({
     setAdminLocalLoading(true);
 
     try {
-      const res = await fetch("/api/auth/login", {
+      const res = await fetch("/api/auth/admin-login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -67,24 +68,35 @@ export default function AdminLoginPage({
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || "Administrative credentials invalid.");
       }
 
-      if (data.user.role === "Voter") {
+      const allowedAdminRoles = [
+        "Super Administrator",
+        "Administrator",
+        "Election Officer",
+        "Moderator",
+        "Verification Officer",
+        "Support Staff",
+        "FAQ Manager",
+      ];
+      if (!data?.user?.role || !allowedAdminRoles.includes(data.user.role)) {
         throw new Error(
-          "Access denied. This login is reserved for administrative accounts.",
+          "Access denied. This login is reserved for authorized administrative accounts.",
         );
       }
 
       setAdminSuccess(
         "Administrative authorization established. Redirecting to the command panel.",
       );
-      localStorage.setItem("votex_token", data.token);
-      setTimeout(() => {
+      if (onAdminAuthenticated) {
+        onAdminAuthenticated(data.token, data.user);
+      } else {
+        localStorage.setItem("votex_token", data.token);
         window.location.reload();
-      }, 800);
+      }
     } catch (err: any) {
       setAdminError(err.message);
     } finally {
@@ -175,10 +187,8 @@ export default function AdminLoginPage({
         <div className="absolute bottom-0 right-0 h-96 w-96 rounded-full bg-blue-500/10 blur-3xl" />
       </div>
 
-      <motion.div
-        initial={{ opacity: 0, y: 18 }}
-        animate={{ opacity: 1, y: 0 }}
-        className={`relative z-10 w-full max-w-xl rounded-3xl border ${cardBg} backdrop-blur-xl overflow-hidden`}
+      <div
+        className={`relative z-10 w-full max-w-xl rounded-3xl border ${cardBg} backdrop-blur-xl overflow-hidden animate-fade-in-up`}
       >
         <div className="flex items-center justify-between px-6 pt-6">
           <button
@@ -476,7 +486,7 @@ export default function AdminLoginPage({
             <span className="font-bold text-emerald-500">{currentPath}</span>
           </div>
         </div>
-      </motion.div>
+      </div>
     </div>
   );
 }

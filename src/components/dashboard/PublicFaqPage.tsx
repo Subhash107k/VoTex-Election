@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from "react";
-import { motion, AnimatePresence } from "motion/react";
-import { ArrowRight, ChevronDown, HelpCircle, RefreshCw } from "lucide-react";
+import { ChevronDown, HelpCircle, RefreshCw } from "lucide-react";
 
 import type { ThemeMode } from "../../types/auth.ts";
+import { fetchWithCache } from "../../utils/apiCache.ts";
 
 interface FaqItem {
   id: string;
@@ -27,21 +27,33 @@ export default function PublicFaqPage({
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
   useEffect(() => {
+    const controller = new AbortController();
     const loadFaqs = async () => {
       try {
-        const res = await fetch("/api/faqs");
-        if (!res.ok) throw new Error("Unable to load FAQ content");
-        const data = await res.json();
-        setFaqs(data.faqs || []);
-      } catch (error) {
-        console.error(error);
-        setFaqs([]);
+        const data = await fetchWithCache<{ faqs?: FaqItem[] }>(
+          "/api/faqs",
+          { signal: controller.signal },
+          60_000,
+        );
+        if (!controller.signal.aborted) {
+          setFaqs(data?.faqs || []);
+        }
+      } catch (error: any) {
+        if (error?.name !== "AbortError" && !controller.signal.aborted) {
+          console.error(error);
+          setFaqs([]);
+        }
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     };
 
-    loadFaqs();
+    void loadFaqs();
+    return () => {
+      controller.abort();
+    };
   }, []);
 
   const isLight = theme === "light";
@@ -118,22 +130,15 @@ export default function PublicFaqPage({
                         className={`h-4 w-4 shrink-0 transition-transform ${isOpen ? "rotate-180 text-emerald-500" : "text-slate-400"}`}
                       />
                     </button>
-                    <AnimatePresence>
-                      {isOpen && (
-                        <motion.div
-                          initial={{ height: 0, opacity: 0 }}
-                          animate={{ height: "auto", opacity: 1 }}
-                          exit={{ height: 0, opacity: 0 }}
-                          className="border-t border-slate-200/70 dark:border-slate-800"
+                    {isOpen && (
+                      <div className="border-t border-slate-200/70 dark:border-slate-800 animate-fade-in">
+                        <div
+                          className={`p-5 text-sm leading-relaxed ${textMuted}`}
                         >
-                          <div
-                            className={`p-5 text-sm leading-relaxed ${textMuted}`}
-                          >
-                            {faq.answer}
-                          </div>
-                        </motion.div>
-                      )}
-                    </AnimatePresence>
+                          {faq.answer}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}

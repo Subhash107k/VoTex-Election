@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 
 import type { ThemeMode } from "../../types/auth";
+import { fetchWithCache } from "../../utils/apiCache";
 
 type DashboardTab =
   | "overview" | "documents" | "family" | "timeline" | "elections" | "myVotes";
@@ -51,18 +52,21 @@ export default function VoterDashboardHeader({
   const [searchQuery, setSearchQuery] = useState("");
   const [notificationsList, setNotificationsList] = useState<any[]>([]);
 
-  const fetchRealNotifs = useCallback(async () => {
+  const fetchRealNotifs = useCallback(async (signal?: AbortSignal) => {
     const token = localStorage.getItem("votex_token");
     if (!token) return;
     try {
-      const res = await fetch("/api/notifications", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.notifications) && data.notifications.length > 0) {
-          setNotificationsList(data.notifications);
-        }
+      const data = await fetchWithCache<{ notifications?: any[] }>(
+        "/api/notifications",
+        { headers: { Authorization: `Bearer ${token}` }, signal },
+        30_000,
+      );
+      if (
+        !signal?.aborted &&
+        Array.isArray(data?.notifications) &&
+        data.notifications.length > 0
+      ) {
+        setNotificationsList(data.notifications);
       }
     } catch {
       // ignore network errors gracefully
@@ -70,7 +74,11 @@ export default function VoterDashboardHeader({
   }, []);
 
   useEffect(() => {
-    void fetchRealNotifs();
+    const controller = new AbortController();
+    void fetchRealNotifs(controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [fetchRealNotifs]);
 
   const toggleTheme = () => {
@@ -312,6 +320,9 @@ export default function VoterDashboardHeader({
           {/* Mobile Menu Trigger */}
           <div className="sm:hidden flex items-center gap-2">
             <button
+              type="button"
+              aria-label="Toggle mobile menu"
+              aria-expanded={mobileOpen}
               onClick={() => setMobileOpen(!mobileOpen)}
               className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
             >
@@ -324,6 +335,51 @@ export default function VoterDashboardHeader({
           </div>
         </div>
       </div>
+
+      {/* Mobile Drawer Menu */}
+      {mobileOpen && (
+        <div className="sm:hidden border-t border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-lg px-4 py-3 space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false);
+              setCurrentPath("/profile/edit");
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl"
+          >
+            <User className="h-4 w-4 text-blue-500" /> View / Edit Profile
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false);
+              setActiveTab("overview");
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl"
+          >
+            <UserCheck className="h-4 w-4 text-emerald-500" /> Biometric Status
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTheme?.(theme === "dark" ? "light" : "dark");
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl"
+          >
+            {theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileOpen(false);
+              onLogout();
+            }}
+            className="w-full flex items-center gap-2 px-3 py-2.5 text-xs font-bold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-xl"
+          >
+            <LogOut className="h-4 w-4 text-red-500" /> Sign Out
+          </button>
+        </div>
+      )}
     </nav>
   );
 }

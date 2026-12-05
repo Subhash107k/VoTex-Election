@@ -1,5 +1,11 @@
 import type { Request, Response } from "express";
+import { Database } from "../src/db/dbService";
 import { FaceVerificationService } from "../services/faceVerification.service";
+import { PadService } from "../services/pad.service";
+import {
+  hasUserVotedInAnyElection,
+  sanitizeFaceSessionRecord,
+} from "../utils/biometricSanitizer";
 import { AuditService } from "../services/audit.service";
 import { SecurityService } from "../services/security.service";
 import { CacheService } from "../services/cache.service";
@@ -11,11 +17,14 @@ import {
   compareFacesSchema,
   updateTemplateSchema,
   batchVerificationSchema,
+  issueChallengeSchema,
+  verifyChallengeFramesSchema,
 } from "../validators/faceVerification.validator";
 
 // Types
 interface RequestContext {
   ipAddress: string;
+  ip?: string;
   userAgent: string;
   deviceFingerprint?: string;
   geoLocation?: {
@@ -42,23 +51,47 @@ interface PaginationParams {
   sortOrder: "asc" | "desc";
 }
 
+function parseGeoLocationHeader(raw: unknown): RequestContext["geoLocation"] {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 512) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.latitude === "number" &&
+      typeof parsed.longitude === "number" &&
+      Number.isFinite(parsed.latitude) &&
+      Number.isFinite(parsed.longitude)
+    ) {
+      return {
+        latitude: parsed.latitude,
+        longitude: parsed.longitude,
+        country: typeof parsed.country === "string" ? parsed.country.slice(0, 64) : undefined,
+        city: typeof parsed.city === "string" ? parsed.city.slice(0, 64) : undefined,
+      };
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
 // Utility Functions
 function requestContext(req: Request): RequestContext {
+  const clientIp = req.ip || req.socket.remoteAddress || "127.0.0.1";
   return {
-    ipAddress:
-      (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() ||
-      req.socket.remoteAddress ||
-      "127.0.0.1",
+    ipAddress: clientIp,
+    ip: clientIp,
     userAgent: req.headers["user-agent"] || "Unknown browser",
     deviceFingerprint: req.headers["x-device-fingerprint"] as string,
-    geoLocation: req.headers["x-geo-location"]
-      ? JSON.parse(req.headers["x-geo-location"] as string)
-      : undefined,
+    geoLocation: parseGeoLocationHeader(req.headers["x-geo-location"]),
     timestamp: Date.now(),
     requestId:
       (req as any).id ||
-      `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-  };
+      `req_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`,
+  } as RequestContext;
 }
 
 function handleError(error: unknown, res: Response, context?: RequestContext) {
@@ -176,7 +209,7 @@ export class FaceVerificationController {
         return res.status(200).json({
           message: "Active verification session already exists",
           verificationId: sessionVerificationId,
-          session: activeSession,
+          session: sanitizeFaceSessionRecord(activeSession),
           warning: "Starting a new session will invalidate the existing one.",
         });
       }
@@ -191,7 +224,7 @@ export class FaceVerificationController {
       if (!canStart.allowed) {
         return res.status(429).json({
           error: "Too many verification attempts",
-          retryAfter: Math.ceil(canStart.retryAfter / 1000) + " seconds",
+          retryAfter: Math.ceil(canStart.retryAfter) + " seconds",
           code: "RATE_LIMIT_EXCEEDED",
           requestId: context.requestId,
         });
@@ -252,28 +285,38 @@ export class FaceVerificationController {
       const input = verifyFaceLivenessSchema.parse(req.body);
       console.log(`[FACE] verify verificationId: ${input.verificationId} for userId: ${req.user.id}`);
 
-      // Validate or auto-recover session
-      let sessionData = await CacheService.get(
+      // Require an existing server-issued session owned by req.user.id (no silent auto-recovery)
+      const sessionData = await CacheService.get(
         `face_session:${input.verificationId}`,
       );
-      if (!sessionData) {
-        sessionData = JSON.stringify({
-          userId: req.user.id,
-          electionId: input.electionId,
-        });
-        await CacheService.set(
-          `face_session:${input.verificationId}`,
-          sessionData,
-          900,
-        );
+      let session: { userId: string; electionId: string } | null = null;
+      if (sessionData) {
+        session = JSON.parse(sessionData);
+      } else {
+        const dbRecord = Database.getFaceVerifications().find(
+          (r: any) => r.id === input.verificationId,
+        ) as any;
+        if (dbRecord) {
+          session = {
+            userId: dbRecord.userId,
+            electionId: dbRecord.electionId,
+          };
+        }
       }
 
-      const session = JSON.parse(sessionData);
-      if (session.userId !== req.user.id) {
+      if (!session) {
+        return res.status(404).json({
+          error: "Verification session was not found. Call /api/face/start first.",
+          code: "SESSION_NOT_FOUND",
+          requestId: context.requestId,
+        });
+      }
+
+      if (session.userId !== req.user.id || session.electionId !== input.electionId) {
         await SecurityService.logSecurityViolation({
           userId: req.user.id,
           type: "SESSION_MISMATCH",
-          details: "Attempted to use another user's verification session",
+          details: "Attempted to use another user's or election's verification session",
           severity: "HIGH",
           context,
         });
@@ -292,7 +335,7 @@ export class FaceVerificationController {
         context,
       );
 
-      // Update cache with verification status
+      // Update session metadata cache only (never populate voting face_verify cache before matching!)
       await CacheService.set(
         `face_session:${input.verificationId}`,
         JSON.stringify({
@@ -302,23 +345,6 @@ export class FaceVerificationController {
         }),
         900,
       );
-
-      // Cache verification result for voting middleware
-      if (result.passed) {
-        await CacheService.set(
-          `face_verify:${req.user.id}:${session.electionId}`,
-          JSON.stringify({
-            id: input.verificationId,
-            sessionId: input.verificationId,
-            verifiedAt: new Date().toISOString(),
-            matchScore: 0,
-            livenessScore: 0,
-            expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
-            method: "live_capture",
-          }),
-          900,
-        );
-      }
 
       // Log audit
       await AuditService.logVerificationEvent({
@@ -468,7 +494,7 @@ export class FaceVerificationController {
         recommendations: !status.verified
           ? {
               action: "complete_verification",
-              startEndpoint: "/api/face-verification/start",
+              startEndpoint: "/api/face/start",
               estimatedTime: "2-3 minutes",
             }
           : undefined,
@@ -490,7 +516,10 @@ export class FaceVerificationController {
 
     try {
       const history = await FaceVerificationService.getHistory(req.user.id);
-      const items = Array.isArray(history) ? history : [];
+      const rawItems = Array.isArray(history) ? history : [];
+      const items = rawItems
+        .map((entry: any) => sanitizeFaceSessionRecord(entry))
+        .filter(Boolean);
 
       // Calculate metrics
       const metrics: VerificationMetrics = {
@@ -557,55 +586,78 @@ export class FaceVerificationController {
    */
   static async getTemplate(req: any, res: Response) {
     const context = requestContext(req);
-
-    try {
-      // Additional security check
-      const hasPermission = await SecurityService.checkPermission(
-        req.user.id,
-        "face_template:read",
-      );
-
-      if (!hasPermission) {
-        return res.status(403).json({
-          error: "Insufficient permissions to access face template",
-          code: "PERMISSION_DENIED",
-          requestId: context.requestId,
-        });
-      }
-
-      const template = await FaceVerificationService.getTemplate(req.user.id);
-
-      return res.json({
-        template,
-        metadata: {
-          lastUpdated: new Date().toISOString(),
-          algorithm: "FaceNet v3",
-          dimensions: template ? template.length : 128,
-        },
-        requestId: context.requestId,
-      });
-    } catch (error) {
-      return handleError(error, res, context);
-    }
+    return res.status(403).json({
+      error: "Raw biometric templates cannot be exported.",
+      code: "BIOMETRIC_EXPORT_FORBIDDEN",
+      requestId: context.requestId,
+    });
   }
 
   /**
-   * Update face template
+   * Update face template (cooldown enforced on user record timestamp; locked after approval)
    */
   static async updateTemplate(req: any, res: Response) {
     const context = requestContext(req);
 
     try {
       const input = updateTemplateSchema.parse(req.body);
+      const user = await Database.getUserById(req.user.id);
+      if (!user) {
+        return res.status(404).json({
+          error: "User account not found",
+          code: "USER_NOT_FOUND",
+          requestId: context.requestId,
+        });
+      }
 
-      // Verify current template before update
-      const currentTemplate = await FaceVerificationService.getTemplate(
+      const existingVaultTemplate = await Database.getBiometricTemplateByUserId(
         req.user.id,
       );
-      if (currentTemplate && (currentTemplate as any).updatedAt) {
-        const lastUpdate = new Date((currentTemplate as any).updatedAt).getTime();
+      const hasEnrolledTemplate =
+        Boolean(existingVaultTemplate) ||
+        (Array.isArray(user.faceTemplate) && user.faceTemplate.length === 128);
+      if (user.isApproved && user.isVerified && hasEnrolledTemplate) {
+        return res.status(403).json({
+          error: "Verified biometric templates cannot be overwritten without administrative re-enrollment.",
+          code: "TEMPLATE_LOCKED",
+          requestId: context.requestId,
+        });
+      }
+
+      // Reject raw browser-computed template updates after voting in ANY election
+      const hasVoted = hasUserVotedInAnyElection(
+        req.user.id,
+        Database.getElections(),
+        Database.getVotes(),
+        Database.getVoterParticipationsSync(),
+      );
+      if (hasVoted) {
+        return res.status(403).json({
+          error: "Biometric template cannot be modified after casting a ballot.",
+          code: "BIOMETRIC_LOCKED_AFTER_VOTE",
+          requestId: context.requestId,
+        });
+      }
+
+      // Reject browser-computed raw embeddings in High-Assurance production mode
+      if (
+        process.env.ALLOW_BROWSER_ONLY_BIOMETRICS === "false" ||
+        (process.env.NODE_ENV === "production" &&
+          process.env.ALLOW_BROWSER_ONLY_BIOMETRICS !== "true")
+      ) {
+        return res.status(403).json({
+          error:
+            "Browser-computed face templates are rejected in High-Assurance Mode. Complete server-side enrollment with PAD.",
+          code: "CLIENT_EMBEDDING_NOT_ACCEPTED",
+          requestId: context.requestId,
+        });
+      }
+
+      const lastUpdateIso = (user as any).faceTemplateUpdatedAt;
+      if (lastUpdateIso) {
+        const lastUpdate = new Date(lastUpdateIso).getTime();
         const cooldownPeriod = 7 * 24 * 60 * 60 * 1000; // 7 days
-        if (Date.now() - lastUpdate < cooldownPeriod) {
+        if (!Number.isNaN(lastUpdate) && Date.now() - lastUpdate < cooldownPeriod) {
           return res.status(429).json({
             error: "Template can only be updated once every 7 days",
             nextAvailableUpdate: new Date(
@@ -688,7 +740,11 @@ export class FaceVerificationController {
 
     try {
       // Verify admin permissions
-      if (req.user.role !== "admin") {
+      if (
+        !["Super Administrator", "Administrator", "Election Officer"].includes(
+          req.user?.role,
+        )
+      ) {
         return res.status(403).json({
           error: "Admin access required",
           code: "ADMIN_REQUIRED",
@@ -726,7 +782,11 @@ export class FaceVerificationController {
     const context = requestContext(req);
 
     try {
-      if (req.user.role !== "admin") {
+      if (
+        !["Super Administrator", "Administrator", "Election Officer"].includes(
+          req.user?.role,
+        )
+      ) {
         return res.status(403).json({
           error: "Admin access required",
           code: "ADMIN_REQUIRED",
@@ -746,44 +806,185 @@ export class FaceVerificationController {
     }
   }
 
-  // Challenge endpoints (stubs)
   static async getChallenge(req: any, res: Response) {
-    const challengeId = `challenge_${Date.now()}`;
-    return res.json({
-      challengeId,
-      prompt: "Please follow the on-screen instructions (blink & turn head).",
-      expiresAt: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
-    });
+    const context = requestContext(req);
+    try {
+      const input = issueChallengeSchema.parse(req.body);
+      const canIssue = await SecurityService.checkRateLimit(
+        req.user.id,
+        "face_challenge_issue",
+        { maxAttempts: 10, windowMs: 300000 },
+      );
+      if (!canIssue.allowed) {
+        return res.status(429).json({
+          error: "Too many challenge requests.",
+          retryAfter: `${canIssue.retryAfter} seconds`,
+          code: "RATE_LIMIT_EXCEEDED",
+          requestId: context.requestId,
+        });
+      }
+
+      const election = Database.getElections().find((e) => e.id === input.electionId);
+      const issued = await PadService.issueChallenge({
+        userId: req.user.id,
+        verificationId: input.verificationId,
+        electionId: input.electionId,
+        securityLevel: election?.securityLevel || "STANDARD",
+      });
+
+      await AuditService.logVerificationEvent({
+        userId: req.user.id,
+        action: "CHALLENGE_ISSUED",
+        sessionId: input.verificationId,
+        electionId: input.electionId,
+        context,
+        metadata: {
+          challengeId: issued.challengeId,
+          actionCount: issued.actions.length,
+        },
+      });
+
+      return res.status(201).json({
+        success: true,
+        ...issued,
+        requestId: context.requestId,
+      });
+    } catch (error) {
+      return handleError(error, res, context);
+    }
   }
 
   static async verifyChallenge(req: any, res: Response) {
-    // Minimal verification stub for development
-    return res.json({
-      success: true,
-      message: "Challenge verified (dev-stub)",
-    });
+    const context = requestContext(req);
+    const startTime = Date.now();
+    try {
+      const input = verifyChallengeFramesSchema.parse(req.body);
+      const canVerify = await SecurityService.checkRateLimit(
+        req.user.id,
+        "face_challenge_verify",
+        { maxAttempts: 10, windowMs: 900000 },
+      );
+      if (!canVerify.allowed) {
+        return res.status(429).json({
+          error: "Too many challenge verification attempts.",
+          retryAfter: `${canVerify.retryAfter} seconds`,
+          code: "RATE_LIMIT_EXCEEDED",
+          requestId: context.requestId,
+        });
+      }
+
+      const result = await PadService.verifyChallengeSubmission({
+        userId: req.user.id,
+        verificationId: input.verificationId,
+        electionId: input.electionId,
+        challengeId: input.challengeId,
+        nonce: input.nonce,
+        frames: input.frames,
+      });
+
+      await AuditService.logVerificationEvent({
+        userId: req.user.id,
+        action:
+          result.padDecision === "PRESENTATION_ATTACK_SUSPECTED"
+            ? "PRESENTATION_ATTACK_SUSPECTED"
+            : result.passed
+              ? "CHALLENGE_PAD_PASSED"
+              : "CHALLENGE_PAD_INCONCLUSIVE",
+        sessionId: input.verificationId,
+        electionId: input.electionId,
+        context,
+        metadata: {
+          challengeId: input.challengeId,
+          challengeStatus: result.challengeStatus,
+          padDecision: result.padDecision,
+          padModelVersion: result.padModelVersion,
+          reasonCode: result.reasonCode,
+          processingTime: Date.now() - startTime,
+        },
+      });
+
+      if (result.padDecision === "PRESENTATION_ATTACK_SUSPECTED") {
+        await Database.recordVerificationAttempt(req.user.id, input.electionId, false);
+      }
+
+      const httpStatus = result.passed
+        ? 200
+        : result.padDecision === "PRESENTATION_ATTACK_SUSPECTED"
+          ? 403
+          : 422;
+
+      return res.status(httpStatus).json({
+        ...result,
+        requestId: context.requestId,
+        processingTime: Date.now() - startTime,
+      });
+    } catch (error) {
+      return handleError(error, res, context);
+    }
   }
 
   static async getLivenessScore(req: any, res: Response) {
     const sessionId = req.params.sessionId;
+    const records = (Database.getFaceVerifications() as any[]) || [];
+    const session = records.find((r) => r.id === sessionId);
+    if (!session) {
+      return res.status(404).json({ error: "Verification session not found" });
+    }
+    const isAdmin = ["Super Administrator", "Administrator", "Election Officer"].includes(req.user?.role);
+    if (session.userId !== req.user?.id && !isAdmin) {
+      return res.status(403).json({ error: "Not authorized to access this verification session" });
+    }
     return res.json({
-      sessionId,
-      livenessScore: 0.95,
-      evaluatedAt: new Date().toISOString(),
+      sessionId: session.id,
+      padDecision: session.padDecision ?? "INCONCLUSIVE",
+      challengeStatus: session.challengeStatus ?? "ISSUED",
+      spoofProbability: session.spoofProbability ?? null,
+      padModelVersion: session.padModelVersion ?? null,
+      status: session.verificationStatus,
+      evaluatedAt: session.verificationTimestamp || session.verificationTime,
     });
   }
 
   static async getVerificationReport(req: any, res: Response) {
     const sessionId = req.params.sessionId;
+    const records = (Database.getFaceVerifications() as any[]) || [];
+    const session = records.find((r) => r.id === sessionId);
+    if (!session) {
+      return res.status(404).json({ error: "Verification session not found" });
+    }
+    const isAdmin = ["Super Administrator", "Administrator", "Election Officer"].includes(req.user?.role);
+    if (session.userId !== req.user?.id && !isAdmin) {
+      return res.status(403).json({ error: "Not authorized to access this verification report" });
+    }
     return res.json({
-      sessionId,
-      report: { summary: "No detailed report in dev" },
+      sessionId: session.id,
+      report: {
+        status: session.verificationStatus,
+        result: session.verificationResult,
+        assuranceMode: session.assuranceMode ?? "browser_non_authoritative",
+        identityMatch: {
+          modelVersion: session.modelVersion ?? null,
+          metric: session.matchMetric ?? null,
+          rawScore: session.rawMatchMetricValue ?? null,
+          threshold: session.threshold ?? null,
+          calibrationStatus: session.calibrationStatus ?? "uncalibrated_hypothesis",
+          similarityScore: session.similarityScore ?? 0,
+        },
+        pad: {
+          decision: session.padDecision ?? "INCONCLUSIVE",
+          challengeStatus: session.challengeStatus ?? null,
+          spoofProbability: session.spoofProbability ?? null,
+          padModelVersion: session.padModelVersion ?? null,
+        },
+        timestamp: session.verificationTimestamp || session.verificationTime,
+      },
     });
   }
 
   static async handleWebhook(req: any, res: Response) {
-    // Accept external webhook payloads in dev
-    console.info("Received verification webhook", req.body);
-    return res.status(200).json({ received: true });
+    return res.status(401).json({
+      error: "Webhook endpoint requires HMAC signature verification and is disabled.",
+      code: "WEBHOOK_DISABLED",
+    });
   }
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { lazy, Suspense, useState, useEffect, useRef, useCallback } from "react";
 import { fetchWithCache } from "../../utils/apiCache.ts";
 import {
   LogOut,
@@ -55,14 +55,14 @@ import {
   CheckCircle2,
   Receipt,
 } from "lucide-react";
-import { motion, AnimatePresence } from "motion/react";
 import { PoliticalParty, Candidate, Election } from "../../types.js";
 import type { ThemeMode } from "../../types/auth.ts";
-import ElectionResults from "./ElectionResults.tsx";
-import ElectionList from "../elections/ElectionList.tsx";
-import FaceVerification from "../../pages/FaceVerification.tsx";
-import EditProfile from "./EditProfile.tsx";
 import { castVote, getLocalVoteReceipts } from "../../services/electionService.ts";
+
+const ElectionResults = lazy(() => import("./ElectionResults.tsx"));
+const ElectionList = lazy(() => import("../elections/ElectionList.tsx"));
+const FaceVerification = lazy(() => import("../../pages/FaceVerification.tsx"));
+const EditProfile = lazy(() => import("./EditProfile.tsx"));
 
 interface CandidateDashboardProps {
   token: string;
@@ -137,23 +137,44 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragActive, setDragActive] = useState(false);
 
-  // Fetch Data
-  const fetchData = useCallback(async () => {
+  const fetchAbortRef = useRef<AbortController | null>(null);
+
+  // Fetch Data (skipped while on EditProfile tab, since EditProfile manages its own cached fetches)
+  const fetchData = useCallback(async (forceRefresh = false) => {
+    fetchAbortRef.current?.abort();
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+
     try {
       setLoading(true);
+      const authHeaders = { Authorization: `Bearer ${token}` };
 
-      // Parallelize primary initial data requests
+      // Parallelize primary initial data requests via shared cache
       const [profileResResult, partiesDataResult, electionsDataResult, notifResResult] =
         await Promise.allSettled([
-          fetch("/api/candidates/profile/me", {
-            headers: { Authorization: `Bearer ${token}` },
-          }).then((r) => r.json()),
-          fetchWithCache<any>("/api/parties", undefined, 30000),
-          fetchWithCache<any>("/api/elections", undefined, 15000),
-          fetch("/api/notifications", {
-            headers: { Authorization: `Bearer ${token}` },
-          }).then((r) => r.json()),
+          fetchWithCache<any>(
+            "/api/candidates/profile/me",
+            { headers: authHeaders, signal: controller.signal },
+            { ttlMs: 25_000, forceRefresh },
+          ),
+          fetchWithCache<any>(
+            "/api/parties",
+            { signal: controller.signal },
+            { ttlMs: 60_000, forceRefresh },
+          ),
+          fetchWithCache<any>(
+            "/api/elections",
+            { signal: controller.signal },
+            { ttlMs: 20_000, forceRefresh },
+          ),
+          fetchWithCache<any>(
+            "/api/notifications",
+            { headers: authHeaders, signal: controller.signal },
+            { ttlMs: 30_000, forceRefresh },
+          ),
         ]);
+
+      if (controller.signal.aborted) return;
 
       const profileData =
         profileResResult.status === "fulfilled" ? profileResResult.value : {};
@@ -174,11 +195,19 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       if (profileData.candidate) {
         const candId = profileData.candidate.id;
         const [analyticsResult, publicResult] = await Promise.allSettled([
-          fetch(`/api/candidates/${candId}/analytics`, {
-            headers: { Authorization: `Bearer ${token}` },
-          }).then((r) => r.json()),
-          fetch(`/api/candidates/${candId}/public`).then((r) => r.json()),
+          fetchWithCache<any>(
+            `/api/candidates/${candId}/analytics`,
+            { headers: authHeaders, signal: controller.signal },
+            { ttlMs: 30_000, forceRefresh },
+          ),
+          fetchWithCache<any>(
+            `/api/candidates/${candId}/public`,
+            { signal: controller.signal },
+            { ttlMs: 30_000, forceRefresh },
+          ),
         ]);
+
+        if (controller.signal.aborted) return;
 
         if (analyticsResult.status === "fulfilled") {
           setAnalytics(analyticsResult.value);
@@ -189,7 +218,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
 
         setProfile(profileData.candidate);
         setFormData({
-          name: profileData.candidate.name || user.fullName || "",
+          name: profileData.candidate.name || user?.fullName || "",
           party: profileData.candidate.party || "",
           biography: profileData.candidate.biography || "",
           education: profileData.candidate.education || "",
@@ -198,8 +227,8 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
           partyLogoUrl: profileData.candidate.partyLogoUrl || "",
           manifestoText: profileData.candidate.manifestoText || "",
           electionId: profileData.candidate.electionId || "",
-          phoneNumber: profileData.candidate.phoneNumber || user.mobile || "",
-          email: profileData.candidate.email || user.email || "",
+          phoneNumber: profileData.candidate.phoneNumber || user?.mobile || "",
+          email: profileData.candidate.email || user?.email || "",
           website: profileData.candidate.website || "",
           socialLinks: profileData.candidate.socialLinks || {
             facebook: "",
@@ -211,21 +240,32 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       } else {
         setFormData((prev) => ({
           ...prev,
-          name: user.fullName || "",
-          email: user.email || "",
-          phoneNumber: user.mobile || "",
+          name: user?.fullName || "",
+          email: user?.email || "",
+          phoneNumber: user?.mobile || "",
         }));
       }
     } catch (e: any) {
-      triggerToast("Error loading profile data", true);
+      if (e?.name !== "AbortError") {
+        triggerToast("Error loading profile data", true);
+      }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
-  }, [token, user]);
+  }, [token, user?.id]);
 
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    if (activeTab === "edit") {
+      setLoading(false);
+      return;
+    }
+    void fetchData();
+    return () => {
+      fetchAbortRef.current?.abort();
+    };
+  }, [activeTab, fetchData]);
 
   const triggerToast = (msg: string, isError = false) => {
     setToast({ msg, isError });
@@ -392,41 +432,44 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
 
   if (activeTab === "edit") {
     return (
-      <EditProfile
-        token={token}
-        user={user}
-        onLogout={onLogout}
-        setCurrentPath={() => setActiveTab("preview")}
-        theme={theme}
-        setTheme={setTheme}
-      />
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-slate-950 text-xs text-slate-400">
+            Loading profile editor…
+          </div>
+        }
+      >
+        <EditProfile
+          token={token}
+          user={user}
+          onLogout={onLogout}
+          setCurrentPath={() => setActiveTab("preview")}
+          theme={theme}
+          setTheme={setTheme}
+        />
+      </Suspense>
     );
   }
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-white transition-colors duration-200">
       {/* Toast Notification */}
-      <AnimatePresence>
-        {toast && (
-          <motion.div
-            initial={{ opacity: 0, y: -20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-center gap-2 ${
-              toast.isError
-                ? "bg-red-50 dark:bg-red-900/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300"
-                : "bg-emerald-50 dark:bg-emerald-900/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
-            }`}
-          >
-            {toast.isError ? (
-              <AlertTriangle className="w-4 h-4" />
-            ) : (
-              <CheckCircle className="w-4 h-4" />
-            )}
-            <span className="text-sm font-medium">{toast.msg}</span>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {toast && (
+        <div
+          className={`fixed top-4 right-4 z-50 px-4 py-3 rounded-xl shadow-lg border text-sm font-medium flex items-center gap-2 animate-fade-in-down ${
+            toast.isError
+              ? "bg-red-50 dark:bg-red-900/50 border-red-200 dark:border-red-800 text-red-700 dark:text-red-300"
+              : "bg-emerald-50 dark:bg-emerald-900/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300"
+          }`}
+        >
+          {toast.isError ? (
+            <AlertTriangle className="w-4 h-4" />
+          ) : (
+            <CheckCircle className="w-4 h-4" />
+          )}
+          <span className="text-sm font-medium">{toast.msg}</span>
+        </div>
+      )}
 
       {/* Main Container */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -472,7 +515,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
               </button>
 
               <button
-                onClick={fetchData}
+                onClick={() => void fetchData(true)}
                 className="p-2.5 hover:bg-slate-100 dark:hover:bg-slate-700 rounded-xl transition-colors"
                 title="Refresh data"
               >
@@ -548,12 +591,20 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
         {/* Main Content */}
         {activeTab === "results" ? (
           <div className="mt-4">
-            <ElectionResults
-              onBack={() => setActiveTab("edit")}
-              isLight={theme === "light"}
-              filterCandidateId={profile?.id}
-              candidateName={profile?.name || user?.fullName}
-            />
+            <Suspense
+              fallback={
+                <div className="py-16 text-center text-xs text-slate-400">
+                  Loading election results…
+                </div>
+              }
+            >
+              <ElectionResults
+                onBack={() => setActiveTab("edit")}
+                isLight={theme === "light"}
+                filterCandidateId={profile?.id}
+                candidateName={profile?.name || user?.fullName}
+              />
+            </Suspense>
           </div>
         ) : activeTab === "vote" ? (
           <div className="space-y-6 mt-4">
@@ -577,15 +628,23 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                 </span>
               </div>
 
-              <ElectionList
-                token={token}
-                user={user}
-                onVote={(e: any, c: any) => {
-                  setCurrentElection(e);
-                  setCurrentCandidate(c);
-                  setShowFaceModal(true);
-                }}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-12 text-center text-xs text-slate-400">
+                    Loading active elections…
+                  </div>
+                }
+              >
+                <ElectionList
+                  token={token}
+                  user={user}
+                  onVote={(e: any, c: any) => {
+                    setCurrentElection(e);
+                    setCurrentCandidate(c);
+                    setShowFaceModal(true);
+                  }}
+                />
+              </Suspense>
             </div>
 
             {/* Voter Receipts */}
@@ -734,17 +793,28 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
               >
                 <X className="h-4 w-4" />
               </button>
-              <FaceVerification
-                token={token}
-                electionId={currentElection?.id || ""}
-                candidateLabel={currentCandidate?.fullName || currentCandidate?.label || currentCandidate?.name || ""}
-                onBack={() => setShowFaceModal(false)}
-                onVerified={(result: any) => {
-                  setVerificationResult(result);
-                  setShowFaceModal(false);
-                  setShowConfirmModal(true);
-                }}
-              />
+              <Suspense
+                fallback={
+                  <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-300">
+                    <RefreshCw className="h-7 w-7 text-blue-400 animate-spin" />
+                    <p className="text-xs font-semibold">
+                      Loading biometric verification module…
+                    </p>
+                  </div>
+                }
+              >
+                <FaceVerification
+                  token={token}
+                  electionId={currentElection?.id || ""}
+                  candidateLabel={currentCandidate?.fullName || currentCandidate?.label || currentCandidate?.name || ""}
+                  onBack={() => setShowFaceModal(false)}
+                  onVerified={(result: any) => {
+                    setVerificationResult(result);
+                    setShowFaceModal(false);
+                    setShowConfirmModal(true);
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         )}

@@ -1,12 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   UserCheck,
-  Mail,
-  Phone,
-  CreditCard,
-  FileText,
-  Calendar,
-  Briefcase,
   Vote,
   ArrowLeft,
   ShieldCheck,
@@ -20,7 +14,27 @@ import PasswordField from "./PasswordField.tsx";
 import PasswordStrength from "../common/PasswordStrength.tsx";
 import type { RegisterForm, ThemeMode } from "../../types/auth.ts";
 import { checkAvailability } from "../../services/authService.ts";
-import NepaliDate from "nepali-date-converter";
+
+type NepaliDateCtor = (typeof import("nepali-date-converter"))["default"];
+let cachedNepaliDateCtor: NepaliDateCtor | null = null;
+let nepaliDateLoadPromise: Promise<NepaliDateCtor | null> | null = null;
+
+function loadNepaliDateCtor(): Promise<NepaliDateCtor | null> {
+  if (cachedNepaliDateCtor) return Promise.resolve(cachedNepaliDateCtor);
+  if (!nepaliDateLoadPromise) {
+    nepaliDateLoadPromise = import("nepali-date-converter")
+      .then((mod) => {
+        const Ctor = (mod.default ?? mod) as NepaliDateCtor;
+        cachedNepaliDateCtor = Ctor;
+        return Ctor;
+      })
+      .catch(() => {
+        nepaliDateLoadPromise = null;
+        return null;
+      });
+  }
+  return nepaliDateLoadPromise;
+}
 
 function formatYmdDate(year: number, month: number, day: number): string {
   const y = String(year).padStart(4, "0");
@@ -29,19 +43,28 @@ function formatYmdDate(year: number, month: number, day: number): string {
   return `${y}-${m}-${d}`;
 }
 
-function convertAdToBsDate(adDateStr: string): string {
-  if (!adDateStr) return "";
+function convertAdToBsDateSync(
+  adDateStr: string,
+  Ctor: NepaliDateCtor | null = cachedNepaliDateCtor,
+): string {
+  if (!adDateStr || !Ctor) return "";
   const d = new Date(`${adDateStr}T00:00:00`);
   if (Number.isNaN(d.getTime())) return "";
   try {
-    const bs = NepaliDate.fromAD(d).getBS();
+    const bs = Ctor.fromAD(d).getBS();
     return formatYmdDate(bs.year, bs.month + 1, bs.date);
   } catch {
     return "";
   }
 }
 
-function convertBsToAdDate(bsDateStr: string): string {
+async function convertAdToBsDateAsync(adDateStr: string): Promise<string> {
+  if (!adDateStr) return "";
+  const Ctor = await loadNepaliDateCtor();
+  return convertAdToBsDateSync(adDateStr, Ctor);
+}
+
+async function convertBsToAdDateAsync(bsDateStr: string): Promise<string> {
   if (!bsDateStr) return "";
   try {
     const parts = bsDateStr.trim().split(/[-/.]/);
@@ -50,7 +73,9 @@ function convertBsToAdDate(bsDateStr: string): string {
     const m = parseInt(parts[1], 10);
     const d = parseInt(parts[2], 10);
     if (!y || !m || !d || m < 1 || m > 12 || d < 1 || d > 32) return "";
-    const nepDate = new NepaliDate(y, m - 1, d);
+    const Ctor = await loadNepaliDateCtor();
+    if (!Ctor) return "";
+    const nepDate = new Ctor(y, m - 1, d);
     const ad = nepDate.getAD();
     return formatYmdDate(ad.year, ad.month + 1, ad.date);
   } catch {
@@ -251,9 +276,23 @@ export default function RegisterPage({
     ? "bg-slate-100 text-slate-900 border-slate-200 shadow-sm transition focus:border-blue-500 focus:bg-white focus:outline-none placeholder:text-slate-400"
     : "bg-slate-950/80 text-white border-slate-800 focus:border-emerald-500 focus:bg-slate-950 focus:outline-none";
 
-  // Date of birth age calculation & AD/BS calendar mode
+  // Date of birth age calculation & AD/BS calendar mode (nepali-date-converter loaded strictly on-demand)
   const [calendarMode, setCalendarMode] = useState<"AD" | "BS">("AD");
-  const [bsDob, setBsDob] = useState(() => convertAdToBsDate(regForm.dob || ""));
+  const [bsDob, setBsDob] = useState(() => convertAdToBsDateSync(regForm.dob || ""));
+
+  useEffect(() => {
+    if (!regForm.dob) {
+      if (calendarMode === "AD") setBsDob("");
+      return;
+    }
+    let active = true;
+    void convertAdToBsDateAsync(regForm.dob).then((converted) => {
+      if (active && converted) setBsDob(converted);
+    });
+    return () => {
+      active = false;
+    };
+  }, [regForm.dob, calendarMode]);
 
   const maxRegisterDob = new Date();
   maxRegisterDob.setFullYear(maxRegisterDob.getFullYear() - 18);
@@ -411,9 +450,17 @@ export default function RegisterPage({
     citizenship: { status: "idle" },
   });
 
+  const checkedValuesRef = useRef<{
+    email?: string;
+    username?: string;
+    phone?: string;
+    nid?: string;
+    citizenship?: string;
+  }>({});
+  const availabilityAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
     const timer = setTimeout(async () => {
-      const nextStatus = { ...identityStatus };
       const queryParams: {
         email?: string;
         username?: string;
@@ -422,139 +469,167 @@ export default function RegisterPage({
         citizenship?: string;
       } = {};
 
+      const statusPatch: Partial<typeof identityStatus> = {};
+
       if (!regForm.email) {
-        nextStatus.email = { status: "idle" };
+        statusPatch.email = { status: "idle" };
+        checkedValuesRef.current.email = undefined;
       } else if (!isValidEmailAddress(regForm.email)) {
-        nextStatus.email = {
+        statusPatch.email = {
           status: "invalid",
           message: "Invalid email format. Must be e.g. name@domain.com",
         };
-      } else {
-        nextStatus.email = { status: "checking" };
+        checkedValuesRef.current.email = undefined;
+      } else if (checkedValuesRef.current.email !== regForm.email) {
+        statusPatch.email = { status: "checking" };
         queryParams.email = regForm.email;
       }
 
       if (!regForm.username) {
-        nextStatus.username = { status: "idle" };
+        statusPatch.username = { status: "idle" };
+        checkedValuesRef.current.username = undefined;
       } else if (regForm.username.length < 3) {
-        nextStatus.username = {
+        statusPatch.username = {
           status: "invalid",
           message: "Username must be at least 3 characters.",
         };
+        checkedValuesRef.current.username = undefined;
       } else if (!/^[a-zA-Z0-9]+$/.test(regForm.username)) {
-        nextStatus.username = {
+        statusPatch.username = {
           status: "invalid",
           message:
             "Username must contain only letters and numbers (no special characters).",
         };
+        checkedValuesRef.current.username = undefined;
       } else if (!/^(?=.*[a-zA-Z])(?=.*[0-9])/.test(regForm.username)) {
-        nextStatus.username = {
+        statusPatch.username = {
           status: "invalid",
           message:
             "Username must contain both letters and numbers (e.g. voter123).",
         };
-      } else {
-        nextStatus.username = { status: "checking" };
+        checkedValuesRef.current.username = undefined;
+      } else if (checkedValuesRef.current.username !== regForm.username) {
+        statusPatch.username = { status: "checking" };
         queryParams.username = regForm.username;
       }
 
       if (!regForm.mobile) {
-        nextStatus.phone = { status: "idle" };
+        statusPatch.phone = { status: "idle" };
+        checkedValuesRef.current.phone = undefined;
       } else if (!isValidNepaliMobile(regForm.mobile)) {
-        nextStatus.phone = {
+        statusPatch.phone = {
           status: "invalid",
           message: "Invalid Nepali mobile number.",
         };
-      } else {
-        nextStatus.phone = { status: "checking" };
+        checkedValuesRef.current.phone = undefined;
+      } else if (checkedValuesRef.current.phone !== regForm.mobile) {
+        statusPatch.phone = { status: "checking" };
         queryParams.phone = regForm.mobile;
       }
 
       if (!regForm.nationalID) {
-        nextStatus.nid = { status: "idle" };
+        statusPatch.nid = { status: "idle" };
+        checkedValuesRef.current.nid = undefined;
       } else if (regForm.nationalID.trim().length < 6) {
-        nextStatus.nid = {
+        statusPatch.nid = {
           status: "invalid",
           message: "National ID must be at least 6 characters.",
         };
-      } else {
-        nextStatus.nid = { status: "checking" };
+        checkedValuesRef.current.nid = undefined;
+      } else if (checkedValuesRef.current.nid !== regForm.nationalID) {
+        statusPatch.nid = { status: "checking" };
         queryParams.nid = regForm.nationalID;
       }
 
       if (!regForm.citizenshipNumber) {
-        nextStatus.citizenship = { status: "idle" };
+        statusPatch.citizenship = { status: "idle" };
+        checkedValuesRef.current.citizenship = undefined;
       } else if (regForm.citizenshipNumber.trim().length < 5) {
-        nextStatus.citizenship = {
+        statusPatch.citizenship = {
           status: "invalid",
           message: "Citizenship number must be at least 5 characters.",
         };
-      } else {
-        nextStatus.citizenship = { status: "checking" };
+        checkedValuesRef.current.citizenship = undefined;
+      } else if (checkedValuesRef.current.citizenship !== regForm.citizenshipNumber) {
+        statusPatch.citizenship = { status: "checking" };
         queryParams.citizenship = regForm.citizenshipNumber;
       }
 
-      setIdentityStatus({ ...nextStatus });
+      if (Object.keys(statusPatch).length > 0) {
+        setIdentityStatus((prev) => ({ ...prev, ...statusPatch }));
+      }
 
       if (Object.keys(queryParams).length === 0) {
         return;
       }
 
+      availabilityAbortRef.current?.abort();
+      const controller = new AbortController();
+      availabilityAbortRef.current = controller;
+
       try {
-        const res = await checkAvailability(queryParams);
+        const res = await checkAvailability(queryParams, controller.signal);
+        if (controller.signal.aborted) return;
         if (res && res.success) {
+          if (queryParams.email) checkedValuesRef.current.email = queryParams.email;
+          if (queryParams.username) checkedValuesRef.current.username = queryParams.username;
+          if (queryParams.phone) checkedValuesRef.current.phone = queryParams.phone;
+          if (queryParams.nid) checkedValuesRef.current.nid = queryParams.nid;
+          if (queryParams.citizenship) checkedValuesRef.current.citizenship = queryParams.citizenship;
+
           setIdentityStatus((prev) => {
             const updated = { ...prev };
             if (queryParams.email) {
               updated.email = res.available.email
                 ? { status: "available", message: "Email available" }
                 : {
-                  status: "taken",
-                  message: res.message?.email || "Email already registered.",
-                };
+                    status: "taken",
+                    message: res.message?.email || "Email already registered.",
+                  };
             }
             if (queryParams.username) {
               updated.username = res.available.username
                 ? { status: "available", message: "Username available" }
                 : {
-                  status: "taken",
-                  message: res.message?.username || "Username already taken.",
-                };
+                    status: "taken",
+                    message: res.message?.username || "Username already taken.",
+                  };
             }
             if (queryParams.phone) {
               updated.phone = res.available.phone
                 ? { status: "available", message: "Phone number available" }
                 : {
-                  status: "taken",
-                  message:
-                    res.message?.phone || "Phone number already registered.",
-                };
+                    status: "taken",
+                    message:
+                      res.message?.phone || "Phone number already registered.",
+                  };
             }
             if (queryParams.nid) {
               updated.nid = res.available.nid
                 ? { status: "available", message: "National ID available" }
                 : {
-                  status: "taken",
-                  message: res.message?.nid || "National ID already exists.",
-                };
+                    status: "taken",
+                    message: res.message?.nid || "National ID already exists.",
+                  };
             }
             if (queryParams.citizenship) {
               updated.citizenship = res.available.citizenship
                 ? {
-                  status: "available",
-                  message: "Citizenship number available",
-                }
+                    status: "available",
+                    message: "Citizenship number available",
+                  }
                 : {
-                  status: "taken",
-                  message:
-                    res.message?.citizenship ||
-                    "Citizenship number already exists.",
-                };
+                    status: "taken",
+                    message:
+                      res.message?.citizenship ||
+                      "Citizenship number already exists.",
+                  };
             }
             return updated;
           });
         }
       } catch (err: any) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
         // Fallback gracefully on rate-limit or network errors so form is never blocked
         setIdentityStatus((prev) => {
           const updated = { ...prev };
@@ -572,7 +647,10 @@ export default function RegisterPage({
       }
     }, 400);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      availabilityAbortRef.current?.abort();
+    };
   }, [
     regForm.email,
     regForm.username,
@@ -750,7 +828,7 @@ export default function RegisterPage({
     }
   };
 
-  const handleFormSubmit = (event: React.FormEvent) => {
+  const handleFormSubmit = async (event: React.FormEvent) => {
     if (
       !isEmailVerifiedLocal ||
       !isSmsVerifiedLocal ||
@@ -763,15 +841,12 @@ export default function RegisterPage({
         setSmsError("Please verify your mobile number before registering.");
       return;
     }
-    // Save account creation timestamp for 10-min cooldown + 20-min allowance window
-    try {
-      localStorage.setItem("votex_account_created_at", Date.now().toString());
-    } catch {
-      console.warn("Failed to save account creation timestamp");
-    }
-    // Mark form as submitted (lock all fields)
     setIsFormSubmitted(true);
-    handleRegisterSubmit(event);
+    try {
+      await handleRegisterSubmit(event);
+    } finally {
+      setIsFormSubmitted(false);
+    }
   };
 
   const renderFieldStatus = (
@@ -995,7 +1070,9 @@ export default function RegisterPage({
                       onClick={() => {
                         setCalendarMode("BS");
                         if (regForm.dob && !bsDob) {
-                          setBsDob(convertAdToBsDate(regForm.dob));
+                          void convertAdToBsDateAsync(regForm.dob).then((converted) => {
+                            if (converted) setBsDob(converted);
+                          });
                         }
                       }}
                       className={`px-2 py-0.5 rounded-md transition ${
@@ -1019,7 +1096,9 @@ export default function RegisterPage({
                       onChange={(e) => {
                         const adVal = e.target.value;
                         setRegForm({ ...regForm, dob: adVal });
-                        setBsDob(convertAdToBsDate(adVal));
+                        void convertAdToBsDateAsync(adVal).then((converted) => {
+                          setBsDob(converted);
+                        });
                       }}
                       className={`w-full rounded-xl border px-3 py-2 text-xs ${inputBg}`}
                     />
@@ -1034,10 +1113,11 @@ export default function RegisterPage({
                       onChange={(e) => {
                         const val = e.target.value;
                         setBsDob(val);
-                        const convertedAd = convertBsToAdDate(val);
-                        if (convertedAd) {
-                          setRegForm({ ...regForm, dob: convertedAd });
-                        }
+                        void convertBsToAdDateAsync(val).then((convertedAd) => {
+                          if (convertedAd) {
+                            setRegForm({ ...regForm, dob: convertedAd });
+                          }
+                        });
                       }}
                       className={`w-full rounded-xl border px-3 py-2 text-xs font-mono ${inputBg}`}
                     />
@@ -1048,7 +1128,7 @@ export default function RegisterPage({
                   {regForm.dob && (
                     <span className="text-[10px] font-semibold text-blue-600 dark:text-blue-400">
                       {calendarMode === "AD"
-                        ? `B.S. Equivalent: ${convertAdToBsDate(regForm.dob) || "N/A"} B.S.`
+                        ? `B.S. Equivalent: ${bsDob || "Converting..."} B.S.`
                         : `A.D. Equivalent: ${regForm.dob} A.D.`}
                     </span>
                   )}
@@ -1321,17 +1401,22 @@ export default function RegisterPage({
                       : " Please try again later."}
                   </span>
                 </div>
-              ) : timingInfo.allowanceEndsAt && timingInfo.reason === "allowed" ? (
-                <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-2">
-                  <span>
-                    ✓ Account creation is now allowed. You have {Math.ceil((timingInfo.allowanceEndsAt - Date.now()) / 1000 / 60)} minutes remaining to create another account.
-                  </span>
-                </div>
               ) : (
-                <VisualCaptchaComponent
-                  onVerifyChange={handleCaptchaVerifyChange}
-                  inputBg={inputBg}
-                />
+                <>
+                  {timingInfo.allowanceEndsAt && timingInfo.reason === "allowed" && (
+                    <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3 text-[11px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-2">
+                      <span>
+                        ✓ Account creation is now allowed. You have{" "}
+                        {Math.max(1, Math.ceil((timingInfo.allowanceEndsAt - Date.now()) / 1000 / 60))}{" "}
+                        minutes remaining to create another account.
+                      </span>
+                    </div>
+                  )}
+                  <VisualCaptchaComponent
+                    onVerifyChange={handleCaptchaVerifyChange}
+                    inputBg={inputBg}
+                  />
+                </>
               )}
             </div>
 

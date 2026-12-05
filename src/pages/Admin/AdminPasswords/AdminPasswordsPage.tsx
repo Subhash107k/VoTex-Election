@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { KeyRound, ShieldCheck, UserCheck, Eye, EyeOff, Lock, AlertCircle, CheckCircle2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { KeyRound, ShieldCheck, Eye, EyeOff, Lock, AlertCircle, CheckCircle2 } from "lucide-react";
 import { PageHeader } from "../../../components/Admin/Shared/PageHeader.tsx";
 import { SectionCard } from "../../../components/Admin/Shared/SectionCard.tsx";
 import PasswordStrength from "../../../components/common/PasswordStrength.tsx";
@@ -11,15 +11,24 @@ interface AdminPasswordsPageProps {
   token: string;
 }
 
+const ADMIN_ROLES = [
+  "Super Administrator",
+  "Administrator",
+  "Election Officer",
+  "Moderator",
+  "Verification Officer",
+  "Support Staff",
+  "FAQ Manager",
+];
+
 export default function AdminPasswordsPage({
   team,
   onChangeAdminPassword,
 }: AdminPasswordsPageProps) {
-  // Filter team members (non-voter staff)
-  const adminStaff = team.filter((member) => member.role !== "Voter");
-  
+  const adminStaff = team.filter((member) => ADMIN_ROLES.includes(member.role));
+
   const [selectedAdminId, setSelectedAdminId] = useState<string>(
-    adminStaff.length > 0 ? adminStaff[0].id : ""
+    adminStaff.length > 0 ? adminStaff[0].id : "",
   );
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -27,6 +36,15 @@ export default function AdminPasswordsPage({
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+
+  useEffect(() => {
+    if (
+      adminStaff.length > 0 &&
+      (!selectedAdminId || !adminStaff.some((m) => m.id === selectedAdminId))
+    ) {
+      setSelectedAdminId(adminStaff[0].id);
+    }
+  }, [adminStaff, selectedAdminId]);
 
   const selectedAdmin = adminStaff.find((member) => member.id === selectedAdminId) || adminStaff[0];
 
@@ -39,8 +57,8 @@ export default function AdminPasswordsPage({
       return;
     }
 
-    if (newPassword.length < 8) {
-      setFeedback({ type: "error", message: "New password must be at least 8 characters long." });
+    if (newPassword.length < 12) {
+      setFeedback({ type: "error", message: "New password must be at least 12 characters long." });
       return;
     }
 

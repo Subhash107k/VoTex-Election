@@ -1,20 +1,14 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import ProfileHeader from "./ProfileHeader";
 import ProfileCard from "./ProfileCard";
 import SummarySidebar from "./SummarySidebar";
-import DocumentGallery from "./DocumentGallery";
-import ElectionList from "../elections/ElectionList";
-import FaceVerification from "../../pages/FaceVerification";
-import FamilyTable from "./FamilyTable";
-import Timeline from "./Timeline";
-import DocumentViewerModal from "./DocumentViewerModal";
-import ComprehensiveProfile from "./ComprehensiveProfile";
 import DashboardStatsCards from "./DashboardStatsCards";
 import DashboardHeroBanner from "./DashboardHeroBanner";
 import VoterDashboardHeader from "./VoterDashboardHeader";
 import useProfile from "../../hooks/useProfile";
 import { getElections, getLocalVoteReceipts, getVotingStatus } from "../../services/electionService";
 import { getApiErrorMessage } from "../../services/apiClient";
+import { invalidateCache } from "../../utils/apiCache";
 import {
   User,
   FileText,
@@ -30,14 +24,22 @@ import {
   Edit,
   X,
   AlertTriangle,
-  Lock,
 } from "lucide-react";
 import type { ThemeMode } from "../../types/auth";
+
+const ElectionList = lazy(() => import("../elections/ElectionList"));
+const FaceVerification = lazy(() => import("../../pages/FaceVerification"));
+const DocumentGallery = lazy(() => import("./DocumentGallery"));
+const FamilyTable = lazy(() => import("./FamilyTable"));
+const Timeline = lazy(() => import("./Timeline"));
+const DocumentViewerModal = lazy(() => import("./DocumentViewerModal"));
+const ComprehensiveProfile = lazy(() => import("./ComprehensiveProfile"));
 
 export default function VoterDashboard({
   token,
   user,
   onLogout,
+  onSessionExpired,
   setCurrentPath,
   theme,
   setTheme,
@@ -45,6 +47,7 @@ export default function VoterDashboard({
   token: string;
   user?: any;
   onLogout: () => void;
+  onSessionExpired?: () => void;
   setCurrentPath: (path: string) => void;
   theme?: ThemeMode;
   setTheme?: (t: ThemeMode) => void;
@@ -68,20 +71,20 @@ export default function VoterDashboard({
   >("overview");
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  // Fetch real active elections & voting status on mount in parallel
+  // Fetch real active elections & voting status on mount in parallel with cancellation
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     const fetchElectionsAndStatus = async () => {
       try {
         const receipts = getLocalVoteReceipts();
         const votedSet = new Set(receipts.map((r: any) => r.electionId));
 
         const [electionsResult, statusResult] = await Promise.allSettled([
-          getElections(token),
-          getVotingStatus(token),
+          getElections(token, { signal: controller.signal }),
+          getVotingStatus(token, { signal: controller.signal }),
         ]);
 
-        if (!active) return;
+        if (controller.signal.aborted) return;
 
         if (electionsResult.status === "fulfilled") {
           const items = electionsResult.value;
@@ -93,16 +96,16 @@ export default function VoterDashboard({
           statusResult.value.forEach((id: string) => votedSet.add(id));
         }
 
-        if (active) {
-          setVotedElectionIds(votedSet);
+        setVotedElectionIds(votedSet);
+      } catch (err: any) {
+        if (err?.name !== "AbortError") {
+          console.error("Failed to load elections", err);
         }
-      } catch (err) {
-        console.error("Failed to load elections", err);
       }
     };
     void fetchElectionsAndStatus();
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [token]);
 
@@ -217,14 +220,28 @@ export default function VoterDashboard({
 
   const handleRefresh = async () => {
     setIsRefreshing(true);
-    await reload();
+    invalidateCache("/api/public/stats");
+    invalidateCache("/api/notifications");
     try {
-      const items = await getElections(token);
-      setActiveElections(items.filter((e: any) => e.status === "Active" || e.active === true));
-    } catch {
-      // ignore
+      const [, electionsResult, statusResult] = await Promise.allSettled([
+        reload(),
+        getElections(token, { forceRefresh: true }),
+        getVotingStatus(token, { forceRefresh: true }),
+      ]);
+      if (electionsResult.status === "fulfilled") {
+        setActiveElections(
+          electionsResult.value.filter((e: any) => e.status === "Active" || e.active === true),
+        );
+      }
+      if (statusResult.status === "fulfilled") {
+        const receipts = getLocalVoteReceipts();
+        const votedSet = new Set(receipts.map((r: any) => r.electionId));
+        statusResult.value.forEach((id: string) => votedSet.add(id));
+        setVotedElectionIds(votedSet);
+      }
+    } finally {
+      setIsRefreshing(false);
     }
-    setTimeout(() => setIsRefreshing(false), 800);
   };
 
   const handleDownload = async (url?: string, name?: string) => {
@@ -254,7 +271,7 @@ export default function VoterDashboard({
     setCurrentPath("/profile/edit");
   };
 
-  if (loading) {
+  if (loading && !user && !profile) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 text-white">
         <div className="flex flex-col items-center gap-4">
@@ -270,7 +287,7 @@ export default function VoterDashboard({
     );
   }
 
-  if (error) {
+  if (error && !user && !profile) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-slate-950 p-6">
         <div className="max-w-md w-full rounded-3xl border border-red-500/30 bg-slate-900/90 p-6 shadow-2xl backdrop-blur-xl">
@@ -426,6 +443,8 @@ export default function VoterDashboard({
               <>
                 <ProfileHeader
                   profile={renderProfile}
+                  token={token}
+                  onSessionExpired={onSessionExpired}
                   onEditProfile={handleEditProfile}
                   onDownloadPdf={handleDownloadAll}
                   onPrint={() => window.print()}
@@ -482,15 +501,23 @@ export default function VoterDashboard({
                   </span>
                 </div>
 
-                <ElectionList
-                  token={token}
-                  user={user}
-                  onVote={(e: any, c: any) => {
-                    setCurrentElection(e);
-                    setCurrentCandidate(c);
-                    setShowFaceModal(true);
-                  }}
-                />
+                <Suspense
+                  fallback={
+                    <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-10 text-center text-xs text-slate-400">
+                      Loading active elections…
+                    </div>
+                  }
+                >
+                  <ElectionList
+                    token={token}
+                    user={user}
+                    onVote={(e: any, c: any) => {
+                      setCurrentElection(e);
+                      setCurrentCandidate(c);
+                      setShowFaceModal(true);
+                    }}
+                  />
+                </Suspense>
               </div>
             )}
 
@@ -611,22 +638,46 @@ export default function VoterDashboard({
 
             {/* Documents Vault Tab */}
             {activeTab === "documents" && (
-              <DocumentGallery
-                documents={renderProfile?.documents || []}
-                onView={(u?: string) => setViewerUrl(u || null)}
-                onDownload={handleDownload}
-              />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-10 text-center text-xs text-slate-400">
+                    Loading documents vault…
+                  </div>
+                }
+              >
+                <DocumentGallery
+                  documents={renderProfile?.documents || []}
+                  onView={(u?: string) => setViewerUrl(u || null)}
+                  onDownload={handleDownload}
+                />
+              </Suspense>
             )}
 
             {/* Timeline Tab */}
             {activeTab === "timeline" && (
-              <Timeline items={safeProfile?.timeline || []} />
+              <Suspense
+                fallback={
+                  <div className="rounded-3xl border border-slate-800 bg-slate-900/80 p-10 text-center text-xs text-slate-400">
+                    Loading timeline…
+                  </div>
+                }
+              >
+                <Timeline items={safeProfile?.timeline || []} />
+              </Suspense>
             )}
 
             {/* Family & Audit Tab */}
             {activeTab === "family" && (
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-                <FamilyTable family={renderProfile?.family || []} />
+                <Suspense
+                  fallback={
+                    <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-8 text-center text-xs text-slate-400">
+                      Loading family records…
+                    </div>
+                  }
+                >
+                  <FamilyTable family={renderProfile?.family || []} />
+                </Suspense>
                 <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
                   <div className="flex items-center gap-3 mb-4 border-b border-slate-800 pb-3">
                     <div className="p-2 bg-purple-500/10 rounded-xl border border-purple-500/20">
@@ -686,11 +737,15 @@ export default function VoterDashboard({
       </main>
 
       {/* Document Viewer Modal */}
-      <DocumentViewerModal
-        open={!!viewerUrl}
-        url={viewerUrl}
-        onClose={() => setViewerUrl(null)}
-      />
+      {viewerUrl && (
+        <Suspense fallback={null}>
+          <DocumentViewerModal
+            open={!!viewerUrl}
+            url={viewerUrl}
+            onClose={() => setViewerUrl(null)}
+          />
+        </Suspense>
+      )}
 
       {/* Full Profile Dossier Modal */}
       {showProfileDossier && (
@@ -703,12 +758,20 @@ export default function VoterDashboard({
             >
               <X className="h-5 w-5" />
             </button>
-            <ComprehensiveProfile token={token} user={user} />
+            <Suspense
+              fallback={
+                <div className="py-16 text-center text-xs text-slate-400">
+                  Loading full profile dossier…
+                </div>
+              }
+            >
+              <ComprehensiveProfile token={token} user={user} />
+            </Suspense>
           </div>
         </div>
       )}
 
-      {/* Live Face Verification Modal for Voting */}
+      {/* Live Face Verification Modal for Voting (Biometrics & TensorFlow loaded ONLY when opened) */}
       {showFaceModal && currentElection && currentCandidate && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-xl">
           <div className="w-full max-w-3xl rounded-3xl bg-slate-950 border border-slate-800 p-6 shadow-2xl relative">
@@ -733,17 +796,28 @@ export default function VoterDashboard({
               </button>
             </div>
 
-            <FaceVerification
-              token={token}
-              electionId={currentElection.id}
-              candidateLabel={currentCandidate.fullName || currentCandidate.label || currentCandidate.name}
-              onBack={() => setShowFaceModal(false)}
-              onVerified={async (result: any) => {
-                setVerificationResult(result);
-                setShowFaceModal(false);
-                setShowConfirmModal(true);
-              }}
-            />
+            <Suspense
+              fallback={
+                <div className="py-16 flex flex-col items-center justify-center gap-3 text-slate-300">
+                  <RefreshCw className="h-7 w-7 text-blue-400 animate-spin" />
+                  <p className="text-xs font-semibold">
+                    Loading biometric verification module…
+                  </p>
+                </div>
+              }
+            >
+              <FaceVerification
+                token={token}
+                electionId={currentElection.id}
+                candidateLabel={currentCandidate.fullName || currentCandidate.label || currentCandidate.name}
+                onBack={() => setShowFaceModal(false)}
+                onVerified={async (result: any) => {
+                  setVerificationResult(result);
+                  setShowFaceModal(false);
+                  setShowConfirmModal(true);
+                }}
+              />
+            </Suspense>
           </div>
         </div>
       )}

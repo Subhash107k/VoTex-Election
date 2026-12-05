@@ -135,10 +135,13 @@ export default function LoginPage({
       {/* Main Login Form Container */}
       <main className="relative z-10 flex-1 flex items-center justify-center px-4 py-8 md:py-12">
         <div className="grid w-full max-w-6xl items-stretch gap-6 lg:grid-cols-[1.05fr_0.95fr]">
-          <section className="relative hidden min-h-[560px] overflow-hidden rounded-lg border border-emerald-900/30 lg:block">
+          <section className="relative hidden min-h-[560px] overflow-hidden rounded-lg border border-emerald-900/30 bg-slate-950 lg:block">
             <img
-              src="https://images.unsplash.com/photo-1544735716-392fe2489ffa?auto=format&fit=crop&q=80&w=1400"
+              src="https://images.unsplash.com/photo-1544735716-392fe2489ffa?auto=format&fit=crop&q=75&w=1000"
               alt="Nepal civic landscape"
+              loading="lazy"
+              decoding="async"
+              fetchPriority="low"
               className="absolute inset-0 h-full w-full object-cover"
             />
             <div className="absolute inset-0 bg-[linear-gradient(90deg,rgba(3,7,18,0.84),rgba(3,7,18,0.42),rgba(3,7,18,0.18))]" />
@@ -280,32 +283,34 @@ export default function LoginPage({
               {!loading && <ArrowRight className="h-4 w-4" />}
             </button>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Demo Quick Auto-fill:</span>
-              <div className="flex flex-wrap gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setLoginForm({ email: "candidate1", password: "Password123!" })}
-                  className="px-2 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-semibold text-[11px] transition cursor-pointer border border-emerald-500/20"
-                >
-                  Candidate 1
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginForm({ email: "candidate2", password: "Password123!" })}
-                  className="px-2 py-1 rounded bg-teal-500/10 hover:bg-teal-500/20 text-teal-600 dark:text-teal-400 font-semibold text-[11px] transition cursor-pointer border border-teal-500/20"
-                >
-                  Candidate 2
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLoginForm({ email: "voter1", password: "Password123!" })}
-                  className="px-2 py-1 rounded bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-400 font-semibold text-[11px] transition cursor-pointer border border-sky-500/20"
-                >
-                  Voter 1
-                </button>
+            {import.meta.env.DEV && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1">
+                <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">Dev Quick Auto-fill:</span>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLoginForm({ email: "candidate1", password: "Password123!" })}
+                    className="px-2 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-semibold text-[11px] transition cursor-pointer border border-emerald-500/20"
+                  >
+                    Candidate 1
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLoginForm({ email: "candidate2", password: "Password123!" })}
+                    className="px-2 py-1 rounded bg-teal-500/10 hover:bg-teal-500/20 text-teal-600 dark:text-teal-400 font-semibold text-[11px] transition cursor-pointer border border-teal-500/20"
+                  >
+                    Candidate 2
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLoginForm({ email: "voter1", password: "Password123!" })}
+                    className="px-2 py-1 rounded bg-sky-500/10 hover:bg-sky-500/20 text-sky-600 dark:text-sky-400 font-semibold text-[11px] transition cursor-pointer border border-sky-500/20"
+                  >
+                    Voter 1
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] text-slate-600 dark:border-emerald-950 dark:bg-[#08110f] dark:text-slate-400 sm:grid-cols-2">
               <div className="flex items-center gap-2">

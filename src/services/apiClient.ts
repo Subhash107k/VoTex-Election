@@ -1,21 +1,61 @@
+export function parseRetryAfterMs(
+  retryAfterHeader: string | null | undefined,
+  bodyRetryAfterSec?: unknown,
+): number | undefined {
+  if (retryAfterHeader) {
+    const trimmed = retryAfterHeader.trim();
+    const numericSec = Number(trimmed);
+    if (Number.isFinite(numericSec) && numericSec >= 0) {
+      return Math.round(numericSec * 1000);
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (!Number.isNaN(parsedDate)) {
+      return Math.max(0, parsedDate - Date.now());
+    }
+  }
+
+  if (bodyRetryAfterSec !== undefined && bodyRetryAfterSec !== null) {
+    const numericBody = Number(bodyRetryAfterSec);
+    if (Number.isFinite(numericBody) && numericBody >= 0) {
+      return Math.round(numericBody * 1000);
+    }
+  }
+
+  return undefined;
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
   field?: string;
   retryAfter?: number;
+  retryAfterMs?: number;
   details: unknown;
 
-  constructor(message: string, status: number, details?: any, retryAfter?: number) {
+  constructor(
+    message: string,
+    status: number,
+    details?: any,
+    retryAfter?: number,
+    retryAfterMs?: number,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.details = details;
     this.retryAfter = retryAfter;
+    this.retryAfterMs =
+      retryAfterMs ?? (retryAfter !== undefined ? retryAfter * 1000 : undefined);
+
     if (details && typeof details === "object") {
       this.code = details.code;
       this.field = details.field;
-      if (!this.retryAfter && details.retryAfter) {
-        this.retryAfter = Number(details.retryAfter);
+      if (this.retryAfter === undefined && details.retryAfter !== undefined) {
+        const parsed = Number(details.retryAfter);
+        if (Number.isFinite(parsed) && parsed >= 0) {
+          this.retryAfter = parsed;
+          this.retryAfterMs = this.retryAfterMs ?? Math.round(parsed * 1000);
+        }
       }
     }
   }
@@ -60,60 +100,66 @@ export async function requestJson<T>(
   url: string,
   options: RequestInit = {},
 ): Promise<ApiResponseBody<T>> {
-  // Ensure headers exist and inject a dev bypass header for local development
   const headers = new Headers(options.headers || {});
-  try {
-    const isLocalhost =
-      typeof window !== "undefined" &&
-      (window.location.hostname === "localhost" ||
-        window.location.hostname === "127.0.0.1");
-    const hasAuth =
-      headers.get("authorization") || headers.get("Authorization");
-    if (isLocalhost && !hasAuth) {
-      headers.set("x-votex-dev-bypass", "true");
-    }
-    try {
-      // If a dev user override is stored in localStorage, forward it to the server
-      if (typeof window !== "undefined" && (window as any).localStorage) {
-        const devUser = (window as any).localStorage.getItem("votex_dev_user");
-        if (devUser) headers.set("x-votex-dev-user", devUser);
-      }
-    } catch (e) {
-      // ignore
-    }
-  } catch (e) {
-    // ignore
-  }
   options = { ...options, headers };
 
   const response = await fetch(buildApiUrl(url), options);
   const data = (await response.json().catch(() => ({}))) as ApiResponseBody<T>;
 
   if (!response.ok) {
-    const retryAfterHeader = response.headers.get("retry-after");
-    const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : data.retryAfter;
+    const retryAfterMs = parseRetryAfterMs(
+      response.headers.get("retry-after"),
+      data.retryAfter,
+    );
+    const retryAfter =
+      retryAfterMs !== undefined ? Math.ceil(retryAfterMs / 1000) : undefined;
     throw new ApiError(
       data.message || data.error || "Something went wrong. Please try again.",
       response.status,
       data,
       retryAfter,
+      retryAfterMs,
     );
   }
 
   return data;
 }
 
-export function getApiErrorMessage(err: unknown, fallback: string = "Operation failed. Please try again."): string {
+export function getApiErrorMessage(
+  err: unknown,
+  fallback: string = "Operation failed. Please try again.",
+): string {
   if (!err) return fallback;
   const anyErr = err as any;
-  if (anyErr?.data?.message && typeof anyErr.data.message === "string") return anyErr.data.message;
-  if (anyErr?.message && typeof anyErr.message === "string" && !anyErr.message.startsWith("VERIFICATION_ERROR") && !anyErr.message.startsWith("ERR_")) {
+  if (anyErr?.status === 429) {
+    const waitSec = anyErr?.retryAfter
+      ? ` Please wait ${anyErr.retryAfter}s before retrying.`
+      : " Please wait a moment before trying again.";
+    return `Too many requests.${waitSec}`;
+  }
+  if (anyErr?.data?.message && typeof anyErr.data.message === "string") {
+    return anyErr.data.message;
+  }
+  if (
+    anyErr?.message &&
+    typeof anyErr.message === "string" &&
+    !anyErr.message.startsWith("VERIFICATION_ERROR") &&
+    !anyErr.message.startsWith("ERR_")
+  ) {
     return anyErr.message;
   }
-  if (anyErr?.data?.error && typeof anyErr.data.error === "string") return anyErr.data.error;
-  if (anyErr?.status === 403) return "Verification or access denied. Please re-verify your identity.";
-  if (anyErr?.status === 409) return "You have already voted in this election.";
-  if (anyErr?.status === 401) return "Session expired. Please log in again.";
+  if (anyErr?.data?.error && typeof anyErr.data.error === "string") {
+    return anyErr.data.error;
+  }
+  if (anyErr?.status === 403) {
+    return "Verification or access denied. Please re-verify your identity.";
+  }
+  if (anyErr?.status === 409) {
+    return "You have already voted in this election.";
+  }
+  if (anyErr?.status === 401) {
+    return "Session expired. Please log in again.";
+  }
   return fallback;
 }
 

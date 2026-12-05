@@ -1,0 +1,64 @@
+{
+  "schemaVersion": "1.0.0",
+  "calibrationVersion": "hyp-2026-11-29-uncalibrated",
+  "calibrationStatus": "uncalibrated_hypothesis",
+  "datasetId": null,
+  "evaluatedAt": null,
+  "warning": "All numeric values below are initial engineering hypotheses. Do not treat them as calibrated production thresholds until empirically validated on an authorized, identity-disjoint real dataset using scripts/evaluateBiometrics.ts.",
+  "capture": {
+    "frameSamplingIntervalMs": 120,
+    "mobileFrameSamplingIntervalMs": 180,
+    "trackerMinIoU": 0.35,
+    "trackerEmaAlpha": 0.35,
+    "stableFramesRequired": 3,
+    "minInterOcularPx": 48,
+    "faceWidthRatioMin": 0.22,
+    "faceWidthRatioMax": 0.58,
+    "centerToleranceRatio": 0.18,
+    "maxYawDeg": 15,
+    "maxPitchDeg": 15,
+    "maxRollDeg": 12,
+    "laplacianBlurVarianceMin": 65,
+    "brightnessMeanMin": 45,
+    "brightnessMeanMax": 215,
+    "highlightClipRatioMax": 0.12,
+    "naturalBlinkDurationMinMs": 80,
+    "naturalBlinkDurationMaxMs": 650
+  },
+  "matching": {
+    "activeModelId": "face-api-resnet34",
+    "activeModelVersion": "face-api-resnet34-v1",
+    "aggregationStrategy": "best_frame",
+    "euclideanMaxDistanceBySecurityLevel": {
+      "LOW": 0.56,
+      "STANDARD": 0.50,
+      "HIGH": 0.46,
+      "CRITICAL": 0.44
+    },
+    "cosineMinSimilarityBySecurityLevel": {
+      "LOW": 0.50,
+      "STANDARD": 0.58,
+      "HIGH": 0.65,
+      "CRITICAL": 0.70
+    }
+  },
+  "pad": {
+    "maxSpoofProbability": 0.35,
+    "inconclusiveBand": [0.25, 0.45],
+    "challengeTtlSeconds": 45,
+    "minChallengeDurationMs": 1200,
+    "actionsRequiredBySecurityLevel": {
+      "LOW": 0,
+      "STANDARD": 2,
+      "HIGH": 3,
+      "CRITICAL": 3
+    },
+    "maxFramesPerSubmission": 6,
+    "maxFrameBytes": 524288,
+    "maxTotalPayloadBytes": 3145728,
+    "minFrameWidth": 320,
+    "minFrameHeight": 240,
+    "maxFrameWidth": 1920,
+    "maxFrameHeight": 1080
+  }
+}

@@ -17,20 +17,47 @@ import {
   Vote,
 } from "lucide-react";
 import DocumentPreview from "../common/DocumentPreview.tsx";
+import { fetchWithCache } from "../../utils/apiCache.ts";
 
 interface ComprehensiveProfileProps {
   token: string;
   user: any;
 }
 type Tone = "success" | "warning" | "danger" | "neutral";
+const formatRenderable = (value: any): string => {
+  if (value === undefined || value === null) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "";
+    return value
+      .map((item) => {
+        if (typeof item === "string" || typeof item === "number") return String(item);
+        if (item && typeof item === "object") {
+          return item.name || item.fullName || item.relation || item.timestamp || JSON.stringify(item);
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join(", ");
+  }
+  if (typeof value === "object") {
+    return Object.entries(value)
+      .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== "")
+      .map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : String(v)}`)
+      .join(" • ");
+  }
+  return String(value).trim();
+};
+
 const first = (...values: any[]) =>
-  values.find(
-    (value) =>
-      value !== undefined && value !== null && String(value).trim() !== "",
-  );
-const shown = (value: any) => first(value) || "Not Provided";
-const date = (value: any) =>
-  value ? new Date(value).toLocaleString() : "Not Provided";
+  values.find((value) => formatRenderable(value) !== "");
+const shown = (value: any) => formatRenderable(first(value)) || "Not Provided";
+const date = (value: any) => {
+  if (!value) return "Not Provided";
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? "Not Provided" : parsed.toLocaleString();
+};
 
 function StatusBadge({ value, tone }: { value: string; tone?: Tone }) {
   const lower = String(value || "").toLowerCase();
@@ -159,23 +186,34 @@ export default function ComprehensiveProfile({
   });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const load = async () => {
+  const load = async (forceRefresh = false, signal?: AbortSignal) => {
     setLoading(true);
     setError("");
     try {
-      const response = await fetch("/api/profile/my-profile", {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!response.ok) throw new Error("Unable to load profile dossier");
-      setData(await response.json());
+      const payload = await fetchWithCache<any>(
+        "/api/profile/my-profile",
+        { headers: { Authorization: `Bearer ${token}` }, signal },
+        { ttlMs: 30_000, forceRefresh },
+      );
+      if (!signal?.aborted && payload) {
+        setData(payload);
+      }
     } catch (cause: any) {
-      setError(cause.message || "Unable to load profile dossier");
+      if (cause?.name !== "AbortError" && !signal?.aborted) {
+        setError(cause.message || "Unable to load profile dossier");
+      }
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) {
+        setLoading(false);
+      }
     }
   };
   useEffect(() => {
-    load();
+    const controller = new AbortController();
+    void load(false, controller.signal);
+    return () => {
+      controller.abort();
+    };
   }, [token]);
   const { user, profile, document, faceVerification } = data;
   const report = user?.verificationReport || {};
@@ -300,7 +338,7 @@ export default function ComprehensiveProfile({
           <StatusBadge value={user?.accountStatus || "Pending"} />
           <button
             type="button"
-            onClick={load}
+            onClick={() => void load(true)}
             title="Refresh profile"
             className="rounded-xl border border-[var(--border-default)] bg-[var(--surface-muted)] p-2 text-[var(--text-primary)] hover:bg-[var(--surface-hover)] transition-colors"
           >

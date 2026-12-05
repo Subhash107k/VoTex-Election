@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { lazy, Suspense, useState, useEffect } from "react";
 import { Vote, RefreshCw, Calendar } from "lucide-react";
 import PublicNavbar from "../public/PublicNavbar.tsx";
 import Hero from "../public/Hero.tsx";
@@ -7,11 +7,13 @@ import StatsSection from "../public/StatsSection.tsx";
 import FaqSection from "../public/FaqSection.tsx";
 import CtaSection from "../public/CtaSection.tsx";
 import PublicFooter from "../public/PublicFooter.tsx";
-import ElectionResults from "./ElectionResults.tsx";
-import PublicFaqPage from "./PublicFaqPage.tsx";
-import PublicContactPage from "./PublicContactPage.tsx";
-import PublicDocsPage from "./PublicDocsPage.tsx";
+import { fetchWithCache } from "../../utils/apiCache.ts";
 import type { PublicLandingProps } from "../../types/auth.ts";
+
+const ElectionResults = lazy(() => import("./ElectionResults.tsx"));
+const PublicFaqPage = lazy(() => import("./PublicFaqPage.tsx"));
+const PublicContactPage = lazy(() => import("./PublicContactPage.tsx"));
+const PublicDocsPage = lazy(() => import("./PublicDocsPage.tsx"));
 
 export default function PublicLanding({
   currentPath,
@@ -30,40 +32,67 @@ export default function PublicLanding({
   const [elections, setElections] = useState<any[]>([]);
   const [electionsLoading, setElectionsLoading] = useState(false);
 
+  const isHomeRoute =
+    currentPath === "/" || currentPath === "" || currentPath === "/home";
+  const isElectionsRoute = currentPath === "/elections";
+
   useEffect(() => {
+    if (!isHomeRoute && !isElectionsRoute) return;
+
+    const controller = new AbortController();
+
     const fetchPublicData = async () => {
-      try {
-        const statsRes = await fetch("/api/public/stats");
-        if (statsRes.ok) {
-          const statsJson = await statsRes.json();
-          setStats(statsJson);
+      if (isHomeRoute) {
+        try {
+          const statsJson = await fetchWithCache<any>(
+            "/api/public/stats",
+            { signal: controller.signal },
+            30_000,
+          );
+          if (!controller.signal.aborted && statsJson) {
+            setStats(statsJson);
+          }
+        } catch (e: any) {
+          if (e?.name !== "AbortError") {
+            console.error("Failed to load platform stats:", e);
+          }
         }
-      } catch (e) {
-        console.error("Failed to load platform stats:", e);
       }
 
-      try {
-        setElectionsLoading(true);
-        const electRes = await fetch("/api/elections");
-        if (electRes.ok) {
-          const electJson = await electRes.json();
-          const electionItems = Array.isArray(electJson.elections)
-            ? electJson.elections
-            : [];
-          const publicElections = electionItems.filter(
-            (el: any) => el.status === "Active" || el.status === "Closed",
+      if (isElectionsRoute) {
+        try {
+          setElectionsLoading(true);
+          const electJson = await fetchWithCache<any>(
+            "/api/elections",
+            { signal: controller.signal },
+            20_000,
           );
-          setElections(publicElections);
+          if (!controller.signal.aborted) {
+            const electionItems = Array.isArray(electJson?.elections)
+              ? electJson.elections
+              : [];
+            const publicElections = electionItems.filter(
+              (el: any) => el.status === "Active" || el.status === "Closed",
+            );
+            setElections(publicElections);
+          }
+        } catch (e: any) {
+          if (e?.name !== "AbortError") {
+            console.error("Failed to download active list:", e);
+          }
+        } finally {
+          if (!controller.signal.aborted) {
+            setElectionsLoading(false);
+          }
         }
-      } catch (e) {
-        console.error("Failed to download active list:", e);
-      } finally {
-        setElectionsLoading(false);
       }
     };
 
-    fetchPublicData();
-  }, [currentPath]);
+    void fetchPublicData();
+    return () => {
+      controller.abort();
+    };
+  }, [isHomeRoute, isElectionsRoute]);
 
   const handleNav = (pathStr: string) => {
     setCurrentPath(pathStr);
@@ -246,21 +275,48 @@ export default function PublicLanding({
         {/* ==================== 3: LIVE RESULTS ROUTE ==================== */}
         {currentPath === "/results" && (
           <div className="py-8 max-w-7xl mx-auto px-4 md:px-8">
-            <ElectionResults onBack={() => handleNav("/")} isLight={isLight} />
+            <Suspense
+              fallback={
+                <div className="py-20 flex flex-col items-center justify-center">
+                  <RefreshCw className="w-8 h-8 text-emerald-500 animate-spin mb-2" />
+                  <span className="text-xs text-slate-400 font-mono">
+                    Loading election results...
+                  </span>
+                </div>
+              }
+            >
+              <ElectionResults onBack={() => handleNav("/")} isLight={isLight} />
+            </Suspense>
           </div>
         )}
 
         {/* ==================== 4: FAQ ROUTE ==================== */}
         {currentPath === "/faq" && (
           <div className="py-8 max-w-7xl mx-auto px-4 md:px-8">
-            <PublicFaqPage handleNav={handleNav} theme={theme} />
+            <Suspense
+              fallback={
+                <div className="py-20 text-center text-xs text-slate-400 font-mono">
+                  Loading FAQ...
+                </div>
+              }
+            >
+              <PublicFaqPage handleNav={handleNav} theme={theme} />
+            </Suspense>
           </div>
         )}
 
         {/* ==================== 5: CONTACT ROUTE ==================== */}
         {currentPath === "/contact" && (
           <div className="py-8 max-w-7xl mx-auto px-4 md:px-8">
-            <PublicContactPage handleNav={handleNav} theme={theme} />
+            <Suspense
+              fallback={
+                <div className="py-20 text-center text-xs text-slate-400 font-mono">
+                  Loading support desk...
+                </div>
+              }
+            >
+              <PublicContactPage handleNav={handleNav} theme={theme} />
+            </Suspense>
           </div>
         )}
 
@@ -269,17 +325,25 @@ export default function PublicLanding({
           currentPath === "/privacy" ||
           currentPath === "/terms") && (
           <div className="py-8 max-w-7xl mx-auto px-4 md:px-8">
-            <PublicDocsPage
-              handleNav={handleNav}
-              theme={theme}
-              type={
-                currentPath === "/privacy"
-                  ? "privacy"
-                  : currentPath === "/terms"
-                    ? "terms"
-                    : "documentation"
+            <Suspense
+              fallback={
+                <div className="py-20 text-center text-xs text-slate-400 font-mono">
+                  Loading documentation...
+                </div>
               }
-            />
+            >
+              <PublicDocsPage
+                handleNav={handleNav}
+                theme={theme}
+                type={
+                  currentPath === "/privacy"
+                    ? "privacy"
+                    : currentPath === "/terms"
+                      ? "terms"
+                      : "documentation"
+                }
+              />
+            </Suspense>
           </div>
         )}
       </main>

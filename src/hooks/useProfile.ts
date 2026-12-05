@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { fetchWithCache } from "../utils/apiCache.ts";
 
 export function normalizeProfilePayload(data: any) {
@@ -444,30 +444,52 @@ export function useProfile(token?: string) {
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async () => {
-    if (!token) return;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await fetchWithCache<any>(
-        "/api/profile/my-profile",
-        { headers: { Authorization: `Bearer ${token}` } },
-        10000,
-      );
-      setProfile(normalizeProfilePayload(data) || data || null);
-    } catch (e: any) {
-      setError(e?.message || "Unknown error");
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
+  const load = useCallback(
+    async (forceRefresh = false) => {
+      if (!token) return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setLoading(true);
+      setError(null);
+      try {
+        const data = await fetchWithCache<any>(
+          "/api/profile/my-profile",
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal,
+          },
+          { ttlMs: 30_000, forceRefresh },
+        );
+        if (!controller.signal.aborted) {
+          setProfile(normalizeProfilePayload(data) || data || null);
+        }
+      } catch (e: any) {
+        if (e?.name !== "AbortError" && !controller.signal.aborted) {
+          setError(e?.message || "Unknown error");
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    },
+    [token],
+  );
 
   useEffect(() => {
-    load();
+    void load(false);
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [load]);
 
-  return { profile, loading, error, reload: load } as const;
+  const reload = useCallback(() => load(true), [load]);
+
+  return { profile, loading, error, reload } as const;
 }
 
 export default useProfile;

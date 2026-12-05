@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from "react";
 import {
-  ArrowRight,
   ShieldCheck,
   Vote,
   Calendar,
   RefreshCw,
 } from "lucide-react";
+import { fetchWithCache } from "../../utils/apiCache.ts";
 
 interface CtaSectionProps {
   onRegisterClick: () => void;
@@ -39,61 +39,80 @@ export default function CtaSection({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let mounted = true;
+    const controller = new AbortController();
     const load = async () => {
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch("/api/elections");
-        if (!res.ok) throw new Error("Failed to load elections");
-        const json = await res.json();
-        const electionItems = Array.isArray(json.elections)
+        const json = await fetchWithCache<any>(
+          "/api/elections",
+          { signal: controller.signal },
+          20_000,
+        );
+        if (controller.signal.aborted) return;
+
+        const electionItems = Array.isArray(json?.elections)
           ? json.elections
           : [];
-        const list: Election[] = electionItems.map((e: any) => ({
-          id: e.id,
-          title: e.title,
-          description: e.description,
-          status: e.status,
-          startDate: e.startDate,
-          endDate: e.endDate,
-        }));
+        const activeRaw = electionItems.find((e: any) => e.status === "Active") || null;
 
-        const active = list.find((e) => e.status === "Active") || null;
-        if (!mounted) return;
+        if (!activeRaw) {
+          setActiveElection(null);
+          setCandidates([]);
+          return;
+        }
+
+        const active: Election = {
+          id: activeRaw.id,
+          title: activeRaw.title,
+          description: activeRaw.description,
+          status: activeRaw.status,
+          startDate: activeRaw.startDate,
+          endDate: activeRaw.endDate,
+        };
         setActiveElection(active);
 
-        if (active) {
-          const candRes = await fetch(
-            `/api/candidates?electionId=${active.id}`,
-          );
-          if (!candRes.ok) throw new Error("Failed to load candidates");
-          const candJson = await candRes.json();
-          const candidateItems = Array.isArray(candJson.candidates)
-            ? candJson.candidates
-            : [];
-          const candList: Candidate[] = candidateItems.map((c: any) => ({
+        // Reuse embedded candidates from /api/elections to eliminate a sequential waterfall fetch
+        if (Array.isArray(activeRaw.candidates)) {
+          const candList: Candidate[] = activeRaw.candidates.map((c: any) => ({
             id: c.id,
-            name: c.name || c.fullName || "Unknown",
+            name: c.name || c.fullName || c.label || "Unknown",
             fullName: c.fullName,
-            party: c.party,
-            electionId: c.electionId,
+            party: c.party || c.politicalPartyName,
+            electionId: c.electionId || active.id,
           }));
-          if (!mounted) return;
           setCandidates(candList);
         } else {
-          setCandidates([]);
+          const candJson = await fetchWithCache<any>(
+            `/api/candidates?electionId=${encodeURIComponent(active.id)}`,
+            { signal: controller.signal },
+            20_000,
+          );
+          if (controller.signal.aborted) return;
+          const candidateItems = Array.isArray(candJson?.candidates)
+            ? candJson.candidates
+            : [];
+          setCandidates(
+            candidateItems.map((c: any) => ({
+              id: c.id,
+              name: c.name || c.fullName || "Unknown",
+              fullName: c.fullName,
+              party: c.party,
+              electionId: c.electionId,
+            })),
+          );
         }
       } catch (err: any) {
+        if (err?.name === "AbortError" || controller.signal.aborted) return;
         console.error(err);
-        if (mounted) setError(err.message || "Unknown error");
+        setError(err.message || "Unknown error");
       } finally {
-        if (mounted) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
-    load();
+    void load();
     return () => {
-      mounted = false;
+      controller.abort();
     };
   }, []);
 

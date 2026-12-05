@@ -6,19 +6,22 @@ import type {
 } from "../types/auth.ts";
 import type { User, UserPreferences } from "../types.js";
 import { authHeader, jsonRequestOptions, requestJson } from "./apiClient.ts";
+import { fetchWithCache } from "../utils/apiCache.ts";
 
-export function getCurrentUser(token: string) {
+export function getCurrentUser(token: string, signal?: AbortSignal) {
   return requestJson<{ user: User | null; sessionExpired?: boolean }>(
     "/api/auth/me",
     {
       headers: authHeader(token),
+      signal,
     },
   );
 }
 
-export function getUserPreferences(token: string) {
+export function getUserPreferences(token: string, signal?: AbortSignal) {
   return requestJson<{ preferences: UserPreferences }>("/api/preferences/me", {
     headers: authHeader(token),
+    signal,
   });
 }
 
@@ -47,13 +50,16 @@ export interface AvailabilityResult {
   message: Record<string, string>;
 }
 
-export function checkAvailability(params: {
-  email?: string;
-  username?: string;
-  phone?: string;
-  nid?: string;
-  citizenship?: string;
-}) {
+export function checkAvailability(
+  params: {
+    email?: string;
+    username?: string;
+    phone?: string;
+    nid?: string;
+    citizenship?: string;
+  },
+  signal?: AbortSignal,
+) {
   const query = new URLSearchParams();
   if (params.email) query.set("email", params.email);
   if (params.username) query.set("username", params.username);
@@ -61,8 +67,10 @@ export function checkAvailability(params: {
   if (params.nid) query.set("nid", params.nid);
   if (params.citizenship) query.set("citizenship", params.citizenship);
 
-  return requestJson<AvailabilityResult>(
-    `/api/auth/check-availability?${query.toString()}`
+  return fetchWithCache<AvailabilityResult>(
+    `/api/auth/check-availability?${query.toString()}`,
+    { signal },
+    20_000,
   );
 }
 

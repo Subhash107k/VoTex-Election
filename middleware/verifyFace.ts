@@ -8,10 +8,10 @@ interface AuthenticatedUser {
 }
 import { Database } from "../src/db/dbService";
 import { FaceVerificationService } from "../services/faceVerification.service";
+import { FallbackVerificationService } from "../services/fallbackVerification.service";
 import { AuditService } from "../services/audit.service";
 import { CacheService } from "../services/cache.service";
 import { FraudDetectionService } from "../services/fraudDetection.service";
-import { toDate } from "../utils/dateUtils";
 
 // Extended Request interface
 interface FaceVerificationRequest extends Request {
@@ -27,6 +27,10 @@ interface FaceVerificationRequest extends Request {
     method: string;
     deviceInfo: any;
     expiresAt: Date;
+    isFallbackToken?: boolean;
+    rawFallbackToken?: string;
+    isWebAuthnAssertion?: boolean;
+    webauthnAssertionId?: string;
   };
 }
 
@@ -48,6 +52,7 @@ interface VerificationRequirements {
   minimumLivenessScore: number;
   maxVerificationAge: number;
   requireChallengeResponse: boolean;
+  requireServerAuthoritative?: boolean;
 }
 
 export async function verifyFace(
@@ -62,12 +67,12 @@ export async function verifyFace(
     `vfy_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
   try {
+    // Never accept security threshold or liveness overrides from client req.body
     const {
       electionId,
       faceVerificationId,
-      requireLiveness = true,
-      minimumMatchScore,
-      minimumLivenessScore,
+      fallbackToken,
+      webauthnAssertionId,
     } = req.body || {};
 
     // Validate election ID
@@ -107,7 +112,8 @@ export async function verifyFace(
       });
     }
 
-    if (!election.isActive) {
+    // Election is active if status === "Active" (also supports legacy isActive boolean)
+    if (election.status !== "Active" && !(election as any).isActive) {
       return res.status(400).json({
         error: "ELECTION_INACTIVE",
         message: "This election is not currently active.",
@@ -121,7 +127,134 @@ export async function verifyFace(
     const userAgent = req.headers["user-agent"] || "Unknown";
     const deviceFingerprint = req.headers["x-device-fingerprint"] as string;
 
-    // Check for suspicious activity
+    // 1. Evaluate supervised dual-control fallback token FIRST (before biometric-failure
+    // fraud lockout so legitimately false-rejected voters with officer-approved tokens
+    // are never disenfranchised). Fail closed on disabled or malformed tokens.
+    if (fallbackToken !== undefined && fallbackToken !== null && fallbackToken !== "") {
+      if (process.env.ENABLE_SUPERVISED_FALLBACK === "false") {
+        return res.status(503).json({
+          error: "FALLBACK_DISABLED",
+          message: "Supervised fallback verification is currently disabled.",
+          code: "ERR_FALLBACK_DISABLED",
+          requestId,
+        });
+      }
+      if (
+        typeof fallbackToken !== "string" ||
+        !fallbackToken.trim().startsWith("fbk_")
+      ) {
+        await AuditService.logSecurityEvent({
+          userId: authReq.user.id,
+          event: "MALFORMED_FALLBACK_TOKEN",
+          details: `Malformed fallback token presented for election ${electionId}`,
+          ip: clientIp,
+          userAgent,
+          severity: "WARNING",
+        });
+        return res.status(403).json({
+          error: "INVALID_FALLBACK_TOKEN",
+          message: "Supervised fallback token is malformed or invalid.",
+          code: "ERR_INVALID_FALLBACK_TOKEN",
+          requestId,
+        });
+      }
+
+      const usableFallback = await FallbackVerificationService.findUsableFallbackToken(
+        fallbackToken.trim(),
+        authReq.user.id,
+        electionId,
+      );
+      if (usableFallback) {
+        await AuditService.logVerificationEvent({
+          userId: authReq.user.id,
+          action: "SUPERVISED_FALLBACK_VERIFIED",
+          electionId,
+          context: { ip: clientIp, userAgent, requestId },
+          metadata: {
+            fallbackRequestId: usableFallback.id,
+            method: "supervised-fallback",
+            processingTime: Date.now() - startTime,
+          },
+        });
+
+        authReq.faceVerification = {
+          id: usableFallback.id,
+          sessionId: usableFallback.id,
+          verifiedAt: new Date(usableFallback.approvedAt || usableFallback.appealDecidedAt || Date.now()),
+          matchScore: 1,
+          livenessScore: 1,
+          template: [],
+          method: "supervised-fallback",
+          deviceInfo: { userAgent },
+          expiresAt: new Date(usableFallback.tokenExpiresAt || Date.now() + 60000),
+          isFallbackToken: true,
+          rawFallbackToken: fallbackToken.trim(),
+        };
+
+        res.setHeader("X-Verification-Method", "supervised-fallback");
+        return next();
+      }
+
+      await AuditService.logSecurityEvent({
+        userId: authReq.user.id,
+        event: "INVALID_FALLBACK_TOKEN",
+        details: `Invalid, expired, or already-used fallback token presented for election ${electionId}`,
+        ip: clientIp,
+        userAgent,
+        severity: "WARNING",
+      });
+      return res.status(403).json({
+        error: "INVALID_FALLBACK_TOKEN",
+        message: "Supervised fallback token is invalid, expired, or already used.",
+        code: "ERR_INVALID_FALLBACK_TOKEN",
+        requestId,
+      });
+    }
+
+    // 1b. Evaluate server-verified W3C WebAuthn Platform Biometric assertion if provided
+    if (typeof webauthnAssertionId === "string" && webauthnAssertionId.trim()) {
+      const usableAssertion = await Database.getUsableWebAuthnAssertion(
+        webauthnAssertionId.trim(),
+        authReq.user.id,
+        electionId,
+      );
+      if (usableAssertion && usableAssertion.userVerified) {
+        await AuditService.logVerificationEvent({
+          userId: authReq.user.id,
+          action: "PLATFORM_BIOMETRIC_VERIFIED",
+          electionId,
+          context: { ip: clientIp, userAgent, requestId },
+          metadata: {
+            assertionId: usableAssertion.id,
+            modalityClaim: usableAssertion.modalityClaim,
+            processingTime: Date.now() - startTime,
+          },
+        });
+        authReq.faceVerification = {
+          id: usableAssertion.id,
+          sessionId: usableAssertion.id,
+          verifiedAt: new Date(usableAssertion.verifiedAt || Date.now()),
+          matchScore: 1,
+          livenessScore: 1,
+          template: [],
+          method: "platform-biometric-webauthn",
+          deviceInfo: { userAgent },
+          expiresAt: new Date(usableAssertion.expiresAt || Date.now() + 60000),
+          isWebAuthnAssertion: true,
+          webauthnAssertionId: usableAssertion.id,
+        };
+        res.setHeader("X-Verification-Method", "platform-biometric-webauthn");
+        return next();
+      }
+      return res.status(403).json({
+        error: "INVALID_WEBAUTHN_ASSERTION",
+        message: "Platform biometric assertion is invalid, expired, or already used.",
+        code: "ERR_INVALID_WEBAUTHN_ASSERTION",
+        requestId,
+      });
+    }
+
+    // Check for suspicious activity (biometric verification paths)
     const fraudCheck = await FraudDetectionService.checkUserActivity(
       authReq.user.id,
       clientIp,
@@ -140,16 +273,16 @@ export async function verifyFace(
 
       return res.status(403).json({
         error: "SECURITY_RISK_DETECTED",
-        message: "Suspicious activity detected. Please contact support.",
+        message: "Suspicious activity detected. Please contact support or request supervised fallback verification.",
         code: "ERR_SECURITY_RISK",
         requestId,
       });
     }
 
-    // Check rate limiting for verification attempts
+    // Check 24-hour rate limiting for verification attempts
     const recentAttempts = await Database.getRecentVerificationAttempts(
       authReq.user.id,
-      CONFIG.RETRY_COOLDOWN,
+      24 * 60 * 60 * 1000,
     );
     const recentAttemptCount = Array.isArray(recentAttempts)
       ? recentAttempts.length
@@ -159,49 +292,19 @@ export async function verifyFace(
       return res.status(429).json({
         error: "TOO_MANY_ATTEMPTS",
         message:
-          "Maximum verification attempts reached. Please try again later.",
+          "Maximum verification attempts reached. Please try again later or request supervised fallback verification.",
         code: "ERR_RATE_LIMIT",
         retryAfter: Math.ceil(CONFIG.RETRY_COOLDOWN / 60000) + " minutes",
         requestId,
       });
     }
 
-    // Check cache for existing valid verification
-    const cachedVerification = await CacheService.get(
-      `face_verify:${authReq.user.id}:${electionId}`,
-    );
+    // Stage D Security Fix (FACE-01): Always validate authoritatively against DB using full
+    // election securityLevel requirements — NEVER bypass via CacheService shortcut!
+    await CacheService.delete(`face_verify:${authReq.user.id}:${electionId}`);
 
-    if (cachedVerification) {
-      const parsedCache = JSON.parse(cachedVerification);
-      if (isVerificationValid(parsedCache, CONFIG)) {
-        authReq.faceVerification = parsedCache;
-
-        // Log successful cache hit
-        await AuditService.logVerificationEvent({
-          userId: authReq.user.id,
-          action: "CACHE_HIT",
-          electionId,
-          context: {
-            ip: clientIp,
-            userAgent,
-          },
-          metadata: {
-            verificationId: parsedCache.id,
-            status: "CACHE_HIT",
-            processingTime: Date.now() - startTime,
-          },
-        });
-
-        return next();
-      }
-    }
-
-    // Set verification requirements based on election security level
-    const requirements = getVerificationRequirements(election.securityLevel, {
-      requireLiveness,
-      minimumMatchScore: minimumMatchScore || CONFIG.MIN_MATCH_SCORE,
-      minimumLivenessScore: minimumLivenessScore || CONFIG.MIN_LIVENESS_SCORE,
-    });
+    // Set verification requirements strictly from server-side election security level
+    const requirements = getVerificationRequirements(election.securityLevel);
 
     // Find usable verification
     const verification = await FaceVerificationService.findUsableVerification(
@@ -288,7 +391,7 @@ export async function verifyFace(
         requestId,
         nextSteps: {
           action: "reverify",
-          endpoint: "/api/face-verification/start",
+          endpoint: "/api/face/start",
           requirements: {
             livenessRequired: requirements.requireLiveness,
             minimumMatchScore: requirements.minimumMatchScore,
@@ -415,41 +518,19 @@ export async function verifyFace(
 
 // Helper Functions
 function getClientIp(req: Request): string {
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string") {
-    return forwarded.split(",")[0].trim();
-  }
-  return req.socket.remoteAddress || "127.0.0.1";
-}
-
-function isVerificationValid(
-  verification: any,
-  config: typeof CONFIG,
-): boolean {
-  if (!verification) return false;
-
-  const verifiedDate = toDate(verification.verifiedAt);
-  if (!verifiedDate) return false;
-
-  const age = Date.now() - verifiedDate.getTime();
-  if (age > config.MAX_VERIFICATION_AGE) return false;
-
-  const expiresDate = toDate(verification.expiresAt);
-  if (expiresDate && expiresDate.getTime() <= Date.now()) {
-    return false;
-  }
-
-  if (typeof verification.matchScore === "number" && verification.matchScore < config.MIN_MATCH_SCORE) {
-    return false;
-  }
-
-  return true;
+  // Rely on Express's trust-proxy-validated req.ip rather than spoofable raw X-Forwarded-For
+  return req.ip || req.socket.remoteAddress || "127.0.0.1";
 }
 
 function getVerificationRequirements(
   securityLevel: string = "STANDARD",
   overrides: Partial<VerificationRequirements> = {},
 ): VerificationRequirements {
+  const enforceServerInStandard =
+    process.env.ALLOW_BROWSER_ONLY_BIOMETRICS === "false" ||
+    (process.env.NODE_ENV === "production" &&
+      process.env.ALLOW_BROWSER_ONLY_BIOMETRICS !== "true");
+
   const baseRequirements: Record<string, VerificationRequirements> = {
     LOW: {
       requireLiveness: false,
@@ -458,6 +539,7 @@ function getVerificationRequirements(
       minimumLivenessScore: 0.50,
       maxVerificationAge: 30 * 60 * 1000, // 30 minutes
       requireChallengeResponse: false,
+      requireServerAuthoritative: false,
     },
     STANDARD: {
       requireLiveness: true,
@@ -465,23 +547,26 @@ function getVerificationRequirements(
       minimumMatchScore: 0.60,
       minimumLivenessScore: 0.50,
       maxVerificationAge: 15 * 60 * 1000, // 15 minutes
-      requireChallengeResponse: false,
+      requireChallengeResponse: enforceServerInStandard,
+      requireServerAuthoritative: enforceServerInStandard,
     },
     HIGH: {
       requireLiveness: true,
-      requireDocumentMatch: true,
+      requireDocumentMatch: false,
       minimumMatchScore: 0.60,
       minimumLivenessScore: 0.50,
       maxVerificationAge: 10 * 60 * 1000, // 10 minutes
       requireChallengeResponse: true,
+      requireServerAuthoritative: true,
     },
     CRITICAL: {
       requireLiveness: true,
-      requireDocumentMatch: true,
+      requireDocumentMatch: false,
       minimumMatchScore: 0.60,
       minimumLivenessScore: 0.50,
       maxVerificationAge: 5 * 60 * 1000, // 5 minutes
       requireChallengeResponse: true,
+      requireServerAuthoritative: true,
     },
   };
 

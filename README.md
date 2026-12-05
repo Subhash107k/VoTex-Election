@@ -4,11 +4,11 @@
 
 ![VoTex](https://img.shields.io/badge/VoTex-Digital%20Voting%20Platform-059669?style=for-the-badge)
 
-![React](https://img.shields.io/badge/React-19.2-61DAFB?style=flat-square\&logo=react)
+![React](https://img.shields.io/badge/React-19.3-61DAFB?style=flat-square\&logo=react)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square\&logo=typescript)
-![Vite](https://img.shields.io/badge/Vite-6-646CFF?style=flat-square\&logo=vite)
+![Vite](https://img.shields.io/badge/Vite-7-646CFF?style=flat-square\&logo=vite)
 ![Express](https://img.shields.io/badge/Express-4.22-000000?style=flat-square\&logo=express)
-![MongoDB](https://img.shields.io/badge/MongoDB-7.3-47A248?style=flat-square\&logo=mongodb)
+![MongoDB](https://img.shields.io/badge/MongoDB-7.9-47A248?style=flat-square\&logo=mongodb)
 ![TensorFlow.js](https://img.shields.io/badge/TensorFlow.js-4.22-FF6F00?style=flat-square\&logo=tensorflow)
 ![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4.3-06B6D4?style=flat-square\&logo=tailwindcss)
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)
@@ -717,8 +717,7 @@ VoTex-Election/
 │   │
 │   ├── data/
 │   ├── db/
-│   │   ├── dbService.ts
-│   │   └── schema.ts
+│   │   └── dbService.ts
 │   │
 │   ├── hooks/
 │   ├── pages/
@@ -744,7 +743,7 @@ VoTex-Election/
 | ----------------- | ------------------------ | ------------------------------------- |
 | Frontend          | React 19                 | User interface                        |
 | Language          | TypeScript 5.8           | Type-safe application development     |
-| Build Tool        | Vite 6                   | Development and production bundling   |
+| Build Tool        | Vite 7                   | Development and production bundling   |
 | Styling           | Tailwind CSS 4           | Responsive UI                         |
 | Animation         | Motion                   | UI transitions and micro-interactions |
 | Backend           | Node.js + Express        | REST API                              |
@@ -871,18 +870,20 @@ Example configuration:
 
 ```env
 NODE_ENV=development
-
 PORT=3000
 
-MONGODB_URI=mongodb://127.0.0.1:27017/votex
+MONGODB_URI=mongodb://127.0.0.1:27017/votex_db
+MONGODB_DB_NAME=votex_db
 
-JWT_SECRET=replace_with_a_long_random_secret
-JWT_EXPIRES_IN=24h
+# Required in production (minimum 32 random characters each)
+JWT_SECRET=replace_with_at_least_32_random_characters_access
+JWT_REFRESH_SECRET=replace_with_at_least_32_random_characters_refresh
+BALLOT_ENCRYPTION_SECRET=replace_with_at_least_32_random_characters_ballot
+VOTE_HMAC_SECRET=replace_with_at_least_32_random_characters_hmac
+BACKUP_ENCRYPTION_SECRET=replace_with_at_least_32_random_characters_backup
 
 FACE_MATCH_THRESHOLD=0.82
-
-ENABLE_SMS_NOTIFICATIONS=false
-ENABLE_EMAIL_NOTIFICATIONS=false
+IMAGE_PROXY_ALLOWLIST=res.cloudinary.com,images.unsplash.com,ui-avatars.com
 ```
 
 ## Production Security
@@ -896,6 +897,11 @@ JWT_SECRET=secret_key
 in production.
 
 Generate a strong random secret and store it securely outside source control.
+
+The image proxy requires a valid bearer token and only fetches exact hosts in
+`IMAGE_PROXY_ALLOWLIST` (with the built-in avatar/image hosts as defaults).
+`ui-avatars.com` responses are requested as PNG; SVG and non-image responses
+remain blocked.
 
 Never commit:
 
@@ -925,7 +931,15 @@ Creates a voter account.
 POST /api/auth/login
 ```
 
-Authenticates the voter.
+Authenticates a voter or candidate.
+
+### Admin Login
+
+```http
+POST /api/auth/admin-login
+```
+
+Authenticates administrative staff (`Super Administrator`, `Administrator`, `Election Officer`, `Moderator`, `Auditor`) with server-side role enforcement.
 
 ### Current User
 
@@ -933,43 +947,51 @@ Authenticates the voter.
 GET /api/auth/me
 ```
 
-Returns the authenticated user's profile.
+Returns the authenticated user's sanitized profile.
 
 ### Complete Profile
 
 ```http
-PUT /api/auth/complete-profile
+POST /api/auth/complete-profile
 ```
 
-Submits the voter verification profile.
+Submits the voter verification profile for administrative review.
 
 ---
 
 # 🧬 Biometric API
 
-### Enroll Face
+### Start Verification Session
 
 ```http
-POST /api/face-verification/enroll
+POST /api/face/start
 ```
 
-Registers the user's biometric representation.
+Starts an authenticated election-bound live face verification session.
 
-### Verify Face
+### Verify Liveness
 
 ```http
-POST /api/face-verification/verify
+POST /api/face/verify
 ```
 
-Compares a live biometric capture against the enrolled representation.
+Validates live quality and interactive liveness signals for an active session.
+
+### Match Face
+
+```http
+POST /api/face/match
+```
+
+Compares a live biometric embedding against the voter's enrolled template on the server.
 
 ### Verification Status
 
 ```http
-GET /api/face-verification/status
+GET /api/face/status?electionId=<id>
 ```
 
-Returns the user's biometric verification status.
+Returns the user's latest usable biometric verification status for the target election.
 
 ---
 
@@ -981,7 +1003,7 @@ Returns the user's biometric verification status.
 GET /api/elections
 ```
 
-Returns published elections.
+Returns elections.
 
 ### Election Details
 
@@ -994,10 +1016,10 @@ Returns election information and candidates.
 ### Cast Vote
 
 ```http
-POST /api/elections/:id/vote
+POST /api/vote
 ```
 
-Submits a ballot after the required eligibility and verification checks.
+Submits an authenticated, AES-256-GCM encrypted ballot after verifying eligibility, active election status, duplicate-vote constraints, and single-use face verification (`faceVerificationId`).
 
 ### Election Results
 
@@ -1005,7 +1027,7 @@ Submits a ballot after the required eligibility and verification checks.
 GET /api/elections/:id/results
 ```
 
-Returns configured election result information.
+Returns election tallies once results are published (or for authorized administrators).
 
 ---
 
